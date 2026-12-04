@@ -43,7 +43,9 @@ module.exports = {
   // quality close to the full 1536 at a third of the size. Changing it means
   // re-embedding every chunk and rebuilding the vector index.
   openaiEmbeddingDimensions: Number(process.env.OPENAI_EMBEDDING_DIMENSIONS) || 512,
-  openaiIngestionModel: process.env.OPENAI_INGESTION_MODEL || 'gpt-5.4-nano',
+  // gpt-5.4-nano resolves context but often credits a reply to the wrong
+  // person; mini keeps who-said-what straight in production replays.
+  openaiIngestionModel: process.env.OPENAI_INGESTION_MODEL || 'gpt-5.4-mini',
   // Files each message of a WhatsApp group linked to several projects under the
   // one project it is about; nano is not reliable enough for this.
   openaiRoutingModel: process.env.OPENAI_ROUTING_MODEL || 'gpt-5.4-mini',

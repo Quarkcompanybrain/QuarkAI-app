@@ -10,6 +10,7 @@ const WhatsAppIngestionBatch = require('../../models/WhatsAppIngestionBatch');
 const { decideAndStore } = require('../memory/ingest.service');
 const { buildProjectContext, accountOwnerName } = require('../memory/projectContext');
 const { routeSharedChatMessages } = require('../memory/routing');
+const { replyChains, formatReplyChain } = require('../memory/replyContext');
 const { splitFileIntoChunks } = require('../memory/split.service');
 const { buildKey, uploadBuffer } = require('../storage/s3.service');
 const { processFile } = require('../processing/processFile');
@@ -130,6 +131,7 @@ async function ingestTextForProject({ messageRecord, source, integration, text, 
         senderPhoneNumber,
         fromMe: messageRecord.fromMe,
         ownerName: messageRecord.fromMe ? await accountOwnerName(integration.userId) : undefined,
+        replyTo: messageRecord.quotedMessageId ? formatReplyChain((await replyChains([messageRecord])).get(String(messageRecord._id)), await accountOwnerName(integration.userId)) || null : undefined,
         sourceMessageId: messageRecord._id,
         whatsappMessageId: messageRecord.messageId,
         messageTimestamp: messageRecord.sentAt,
@@ -222,6 +224,7 @@ function pendingProjectIngestionFilter(group, now = new Date()) {
  * write, so memories name people instead of copying the number.
  */
 async function resolveMentionNames(messages) {
+  if (!messages.length) return new Map();
   const numbers = new Set();
   for (const message of messages) for (const match of (message.content || '').matchAll(/@(\d{6,})/g)) numbers.add(match[1]);
   if (!numbers.size) return new Map();
@@ -246,10 +249,10 @@ function withMentionNames(text, names) {
  * account's own messages carry its owner's name, not "You"); ids are labelled
  * as internal so they are used for tool calls but never copied into memory.
  */
-function batchTranscript(messages, ownerName, mentionNames = new Map()) {
+function batchTranscript(messages, ownerName, mentionNames = new Map(), chains = new Map()) {
   return `WhatsApp message batch. Each recordId is an internal database id: include every supporting recordId in sourceMessageIds, but never write ids into memory text.\n\n${messages.map((message, index) => {
     const sender = message.fromMe ? ownerName || 'the account owner' : message.senderName || message.senderPhoneNumber || 'Unknown sender';
-    return `Message ${index + 1}\n- recordId: ${message._id}\n- WhatsApp message id (internal): ${message.messageId}\n- Sent at: ${message.sentAt.toISOString()}\n- Sender: ${sender}${message.fromMe ? ' (the person who connected this WhatsApp account)' : ''}\n- Sender id (internal, for get_whatsapp_chat_context only): ${message.senderJid || 'unknown'}\n- Sender phone: ${message.senderPhoneNumber || 'unknown'}\n- Chat: ${message.chatName || 'Unnamed chat'}\n- Group: ${message.isGroup ? 'yes' : 'no'}\n- Type: ${message.messageType}\n- Reply to: ${message.quotedMessageId || 'none'}\n- Mentions (internal ids): ${(message.mentionedJids || []).join(', ') || 'none'}\n- Text: ${withMentionNames(message.content, mentionNames)}`;
+    return `Message ${index + 1}\n- recordId: ${message._id}\n- WhatsApp message id (internal): ${message.messageId}\n- Sent at: ${message.sentAt.toISOString()}\n- Sender: ${sender}${message.fromMe ? ' (the person who connected this WhatsApp account)' : ''}\n- Sender id (internal, for get_whatsapp_chat_context only): ${message.senderJid || 'unknown'}\n- Sender phone: ${message.senderPhoneNumber || 'unknown'}\n- Chat: ${message.chatName || 'Unnamed chat'}\n- Group: ${message.isGroup ? 'yes' : 'no'}\n- Type: ${message.messageType}\n- Mentions (internal ids): ${(message.mentionedJids || []).join(', ') || 'none'}${message.quotedMessageId ? `\n- Reply to message id (internal): ${message.quotedMessageId}${chains.has(String(message._id)) ? '' : ' (not stored; use get_whatsapp_chat_context to look around this time)'}` : ''}${formatReplyChain(chains.get(String(message._id)), ownerName, '', (text) => withMentionNames(text, mentionNames))}\n- Text: ${withMentionNames(message.content, mentionNames)}`;
   }).join('\n\n')}`;
 }
 
@@ -474,7 +477,12 @@ async function processTextBatchGroup(group, { force = false } = {}) {
       projectId: source.projectId,
       ownerId: integration.userId,
       sourceType: 'whatsapp',
-      text: batchTranscript(messages, ownerName, await resolveMentionNames(messages)),
+      text: await (async () => {
+        const chains = await replyChains(messages);
+        // Names for @mentions in the batch and in the messages it replies to.
+        const mentionNames = await resolveMentionNames([...messages, ...[...chains.values()].flat()]);
+        return batchTranscript(messages, ownerName, mentionNames, chains);
+      })(),
       projectContext,
       metadata: {
         integrationId: integration._id,

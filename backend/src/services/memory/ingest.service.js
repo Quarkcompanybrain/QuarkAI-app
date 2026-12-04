@@ -8,7 +8,7 @@ const { assertAiAvailable, noteAiError, shouldReport } = require('../../utils/ai
 const SYSTEM_PROMPT = `You maintain a company's permanent knowledge base. Teams later search it and it feeds a daily brief to leadership, so every entry must be accurate, attributed to the right client and person, and worth reading on its own. You're given one candidate piece of content — a chunk of an uploaded document, a single chat message, a chronological batch of WhatsApp messages, one email, or one Cheerio AI customer-conversation event. Decide what to do with it:
 
 1. Call search_memory first to check whether related or contradicting information is already stored.
-2. For a potentially useful WhatsApp message that depends on earlier discussion, call get_whatsapp_chat_context before deciding. Select focused query parameters (sender, direction, time range, type, reply, mention, text, or ingestion state) based on what you need to resolve. It only searches the same chat. Use it to resolve references, decisions, and updates; do not save a fragment that loses its meaning without that context.
+2. Resolve what each WhatsApp message refers to before deciding. A reply shows the message it replies to under "Replying to". When a message still depends on something not shown — "this", "that", "it", "iska", "same", "done", "approved", "go ahead", "any update?", a bare link or file, an answer without its question — call get_whatsapp_chat_context to find it: pass messageIds to fetch a specific message (such as one a reply points to), or use a short time window before the message, the sender, or text search. It only searches the same chat. Never skip a message as meaningless, and never save it as a vague fragment, until you have looked; once resolved, save the complete fact (e.g. "Quid creative 9 approved for posting", not "Rithik said go ahead").
 3. If this is new information worth remembering, call save_memory. For a WhatsApp batch, include the recordId of every supporting message in sourceMessageIds, and combine messages only when they establish one coherent fact.
 4. If it updates or corrects something search_memory found, call edit_memory on that entry instead of creating a duplicate. For a WhatsApp batch, include the supporting recordIds in sourceMessageIds.
 5. For an email or a Cheerio event, save only its new content; any earlier thread or conversation messages shown are context and were already evaluated.
@@ -20,6 +20,7 @@ What is not: greetings, small talk, acknowledgements ("ok", "noted", "will send"
 How to write an entry:
 - State the fact, not the conversation. Write "Rovano's Diwali reel is approved; post on 28 Oct (owner: Saloni)", not "Saloni asked … and Rithik replied …". Quote exact wording only when the wording itself matters (a promise, a price, a client's complaint).
 - Say who and what concretely: name the client or brand and the people involved. Never write "you", "your", "the connected account" or "this chat" — use the sender's name. Never copy internal ids such as recordIds, JIDs, "@lid" or "@s.whatsapp.net" values into an entry.
+- Credit every statement, request or approval to the person who sent that message (the Sender line, or the sender inside "Replying to"), never to the person they replied to. Name a company or team only when the message says which side the person is on; otherwise use the person's name.
 - Write only what the cited messages say. Do not infer owners, prices, assignments or outcomes that the messages do not state, and include in sourceMessageIds only the messages that actually support the entry.
 - Keep absolute dates: turn "today", "tomorrow" or "next Monday" into a date using the message's own sent time, not the current time.
 
@@ -51,7 +52,7 @@ function candidateContent(text, metadata) {
 
   const sentAt = metadata.messageTimestamp ? new Date(metadata.messageTimestamp).toISOString() : 'unknown';
   const sender = metadata.fromMe ? (metadata.ownerName || 'the account owner') : metadata.senderName || metadata.senderPhoneNumber || 'Unknown sender';
-  return `WhatsApp message context:\n- Sender: ${sender}${metadata.fromMe ? ' (sent by the person who connected this WhatsApp account)' : ''}\n- Sent at: ${sentAt}\n- Chat: ${metadata.chatName || 'Unnamed chat'}\n\nMessage:\n${text}`;
+  return `WhatsApp message context:\n- Sender: ${sender}${metadata.fromMe ? ' (sent by the person who connected this WhatsApp account)' : ''}\n- Sent at: ${sentAt}\n- Chat: ${metadata.chatName || 'Unnamed chat'}${metadata.replyTo || ''}\n\nMessage:\n${text}`;
 }
 
 function openAiTools(sourceType) {

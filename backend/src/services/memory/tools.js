@@ -61,7 +61,7 @@ const EDIT_MEMORY_TOOL = {
 const WHATSAPP_CHAT_CONTEXT_TOOL = {
   name: 'get_whatsapp_chat_context',
   description:
-    'Query stored messages from this same WhatsApp chat. Choose only the filter parameters needed to resolve the current message: direction, sender, date range, message type, quoted message, mentions, text, or ingestion state. The integration and chat are always locked to the current message, so this tool cannot read another chat. Use focused queries first, then page farther back or broaden filters only when needed.',
+    'Query stored messages from this same WhatsApp chat to find what a message refers to. Fetch specific messages by id (e.g. the original of a reply), or filter by direction, sender, date range, message type, replies, mentions, text, or ingestion state. The integration and chat are always locked to the current message, so this tool cannot read another chat. Use focused queries first, then page farther back or broaden filters only when needed.',
   input_schema: {
     type: 'object',
     properties: {
@@ -72,7 +72,8 @@ const WHATSAPP_CHAT_CONTEXT_TOOL = {
       senderJids: { type: 'array', items: { type: 'string' }, description: 'Optional exact sender JIDs to include, especially useful for group participants.' },
       senderNames: { type: 'array', items: { type: 'string' }, description: 'Optional sender names to match case-insensitively.' },
       messageTypes: { type: 'array', items: { type: 'string' }, description: 'Optional message types to include, such as text, extended_text, image, or document.' },
-      quotedMessageId: { type: 'string', description: 'Optional WhatsApp message ID. Return replies to that message.' },
+      messageIds: { type: 'array', items: { type: 'string' }, description: 'Optional WhatsApp message ids to fetch exactly, e.g. the message a reply points to (its "Reply to message id"). Other filters are ignored when this is set.' },
+      quotedMessageId: { type: 'string', description: 'Optional WhatsApp message id. Return the later messages that reply to that message.' },
       mentionedJid: { type: 'string', description: 'Optional JID. Return messages that mention it.' },
       textSearch: { type: 'string', description: 'Optional words to search for in plaintext content; a message matches if it contains any of them. Prefer this for topical searches.' },
       textContains: { type: 'string', description: 'Optional literal text fragment to search in stored plaintext message content.' },
@@ -187,6 +188,11 @@ async function executeIngestTool(name, input, ctx) {
       sentAt: { $lte: beforeSentAt },
     };
     if (afterSentAt) filter.sentAt.$gte = afterSentAt;
+    // Exact lookup, e.g. the original of a reply: same chat, any time.
+    if (Array.isArray(input.messageIds) && input.messageIds.length) {
+      for (const key of Object.keys(filter)) if (!['integrationId', 'chatJid'].includes(key)) delete filter[key];
+      filter.messageId = { $in: input.messageIds.slice(0, 20).map((id) => String(id).slice(0, 200)) };
+    }
     if (input.direction === 'sent') filter.fromMe = true;
     if (input.direction === 'received') filter.fromMe = false;
     if (Array.isArray(input.senderJids) && input.senderJids.length) filter.senderJid = { $in: input.senderJids.slice(0, 20) };

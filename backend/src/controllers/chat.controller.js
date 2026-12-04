@@ -1,5 +1,6 @@
 const Sentry = require('@sentry/node');
 const ChatSession = require('../models/ChatSession');
+const Project = require('../models/Project');
 const Message = require('../models/Message');
 const { streamAnswer, generateChatTitle } = require('../services/agent/claude.service');
 const { ApiError } = require('../utils/ApiError');
@@ -94,11 +95,13 @@ const sendMessage = asyncHandler(async (req, res) => {
   const sendEvent = (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 
   try {
+    const project = session.scope === 'project' ? await Project.findById(session.projectId).select('name description').lean() : null;
     const { text: fullText, sources } = await streamAnswer({
       history,
       orgId: req.org.id,
       scope: session.scope,
       projectId: session.projectId,
+      project,
       ownerId: req.user.id,
       onToken: (delta) => sendEvent('token', { delta }),
     });

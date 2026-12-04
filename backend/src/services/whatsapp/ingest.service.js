@@ -8,6 +8,9 @@ const WhatsAppChat = require('../../models/WhatsAppChat');
 const WhatsAppMessage = require('../../models/WhatsAppMessage');
 const WhatsAppIngestionBatch = require('../../models/WhatsAppIngestionBatch');
 const { decideAndStore } = require('../memory/ingest.service');
+const { buildProjectContext, accountOwnerName } = require('../memory/projectContext');
+const { routeSharedChatMessages } = require('../memory/routing');
+const { replyChains, formatReplyChain } = require('../memory/replyContext');
 const { splitFileIntoChunks } = require('../memory/split.service');
 const { buildKey, uploadBuffer } = require('../storage/s3.service');
 const { processFile } = require('../processing/processFile');
@@ -127,6 +130,8 @@ async function ingestTextForProject({ messageRecord, source, integration, text, 
         senderName,
         senderPhoneNumber,
         fromMe: messageRecord.fromMe,
+        ownerName: messageRecord.fromMe ? await accountOwnerName(integration.userId) : undefined,
+        replyTo: messageRecord.quotedMessageId ? formatReplyChain((await replyChains([messageRecord])).get(String(messageRecord._id)), await accountOwnerName(integration.userId)) || null : undefined,
         sourceMessageId: messageRecord._id,
         whatsappMessageId: messageRecord.messageId,
         messageTimestamp: messageRecord.sentAt,
@@ -213,10 +218,41 @@ function pendingProjectIngestionFilter(group, now = new Date()) {
   };
 }
 
-function batchTranscript(messages) {
-  return `WhatsApp message batch. Each recordId is a database message record id. When saving or updating memory, include every supporting recordId in sourceMessageIds.\n\n${messages.map((message, index) => {
-    const sender = message.senderName || message.senderJid || (message.fromMe ? 'You' : 'Unknown sender');
-    return `Message ${index + 1}\n- recordId: ${message._id}\n- WhatsApp message id: ${message.messageId}\n- Sent at: ${message.sentAt.toISOString()}\n- Sender: ${sender}\n- Sender JID: ${message.senderJid || 'unknown'}\n- Sender phone: ${message.senderPhoneNumber || 'unknown'}\n- Direction: ${message.fromMe ? 'sent by connected account' : 'received'}\n- Chat: ${message.chatName || message.chatJid}\n- Group: ${message.isGroup ? 'yes' : 'no'}\n- Type: ${message.messageType}\n- Reply to: ${message.quotedMessageId || 'none'}\n- Mentions: ${(message.mentionedJids || []).join(', ') || 'none'}\n- Text: ${message.content}`;
+/**
+ * WhatsApp mentions arrive as "@<number>" (a phone number or an anonymous
+ * LID). Map each to the participant's name where the chat has seen them
+ * write, so memories name people instead of copying the number.
+ */
+async function resolveMentionNames(messages) {
+  if (!messages.length) return new Map();
+  const numbers = new Set();
+  for (const message of messages) for (const match of (message.content || '').matchAll(/@(\d{6,})/g)) numbers.add(match[1]);
+  if (!numbers.size) return new Map();
+  const { integrationId, chatJid } = messages[0];
+  const senders = await WhatsAppMessage.find({
+    integrationId,
+    chatJid,
+    senderName: { $nin: [null, ''] },
+    senderJid: { $in: [...numbers].flatMap((number) => [`${number}@lid`, `${number}@s.whatsapp.net`]) },
+  })
+    .select('senderJid senderName')
+    .lean();
+  return new Map(senders.map((sender) => [sender.senderJid.split('@')[0], sender.senderName]));
+}
+
+function withMentionNames(text, names) {
+  return (text || '').replace(/@(\d{6,})/g, (_, number) => `@${names.get(number) || 'a group member'}`);
+}
+
+/**
+ * The batch as the ingestion model sees it. Senders are named (the connected
+ * account's own messages carry its owner's name, not "You"); ids are labelled
+ * as internal so they are used for tool calls but never copied into memory.
+ */
+function batchTranscript(messages, ownerName, mentionNames = new Map(), chains = new Map()) {
+  return `WhatsApp message batch. Each recordId is an internal database id: include every supporting recordId in sourceMessageIds, but never write ids into memory text.\n\n${messages.map((message, index) => {
+    const sender = message.fromMe ? ownerName || 'the account owner' : message.senderName || message.senderPhoneNumber || 'Unknown sender';
+    return `Message ${index + 1}\n- recordId: ${message._id}\n- WhatsApp message id (internal): ${message.messageId}\n- Sent at: ${message.sentAt.toISOString()}\n- Sender: ${sender}${message.fromMe ? ' (the person who connected this WhatsApp account)' : ''}\n- Sender id (internal, for get_whatsapp_chat_context only): ${message.senderJid || 'unknown'}\n- Sender phone: ${message.senderPhoneNumber || 'unknown'}\n- Chat: ${message.chatName || 'Unnamed chat'}\n- Group: ${message.isGroup ? 'yes' : 'no'}\n- Type: ${message.messageType}\n- Mentions (internal ids): ${(message.mentionedJids || []).join(', ') || 'none'}${message.quotedMessageId ? `\n- Reply to message id (internal): ${message.quotedMessageId}${chains.has(String(message._id)) ? '' : ' (not stored; use get_whatsapp_chat_context to look around this time)'}` : ''}${formatReplyChain(chains.get(String(message._id)), ownerName, '', (text) => withMentionNames(text, mentionNames))}\n- Text: ${withMentionNames(message.content, mentionNames)}`;
   }).join('\n\n')}`;
 }
 
@@ -420,13 +456,34 @@ async function processTextBatchGroup(group, { force = false } = {}) {
       return;
     }
 
+    const ownerName = await accountOwnerName(integration.userId);
+    const projectContext = await buildProjectContext(project, { integrationId: integration._id, chatJid: group.chatJid });
+    // A group shared by several projects: keep only the messages about this
+    // project; the rest are filed under their own project or none.
+    if (projectContext.sharedWith.length) {
+      const routes = await routeSharedChatMessages({ messages, linkedProjects: projectContext.linkedProjects, ownerName, traceId });
+      const elsewhere = messages.filter((message) => routes.get(String(message._id)) !== String(project._id));
+      await Promise.all(elsewhere.map((message) => completeBatchEntry(message._id, group, batchId, {
+        status: 'skipped',
+        reason: routes.get(String(message._id)) ? 'About another project that shares this chat.' : 'Not about any project that shares this chat.',
+      })));
+      messages = messages.filter((message) => routes.get(String(message._id)) === String(project._id));
+      Sentry.logger.info('WhatsApp shared chat batch routed', { traceId, batchId, group, kept: messages.length, skipped: elsewhere.length });
+      if (!messages.length) return;
+    }
+
     const outcome = await decideAndStore({
       orgId: source.orgId,
       projectId: source.projectId,
       ownerId: integration.userId,
       sourceType: 'whatsapp',
-      text: batchTranscript(messages),
-      projectContext: { name: project.name, description: project.description, websiteUrl: project.websiteUrl },
+      text: await (async () => {
+        const chains = await replyChains(messages);
+        // Names for @mentions in the batch and in the messages it replies to.
+        const mentionNames = await resolveMentionNames([...messages, ...[...chains.values()].flat()]);
+        return batchTranscript(messages, ownerName, mentionNames, chains);
+      })(),
+      projectContext,
       metadata: {
         integrationId: integration._id,
         chatJid: group.chatJid,
@@ -774,6 +831,21 @@ async function runAttachmentEntry({ messageId, projectId, sourceId, attachment =
     }
     Sentry.logger.info('WhatsApp project ingestion started', { traceId, messageId: messageRecord.messageId, projectId: String(projectId), attempt: entry.attempts, fileId });
 
+    const ownerName = await accountOwnerName(integration.userId);
+    const projectContext = await buildProjectContext(project, { integrationId: integration._id, chatJid: source.chatJid });
+    if (projectContext.sharedWith.length) {
+      const routes = await routeSharedChatMessages({ messages: [messageRecord], linkedProjects: projectContext.linkedProjects, ownerName, traceId });
+      const routedTo = routes.get(String(messageRecord._id));
+      if (routedTo !== String(project._id)) {
+        await finishAttachmentEntry(messageId, group, {
+          status: 'skipped',
+          reason: routedTo ? 'About another project that shares this chat.' : 'Not about any project that shares this chat.',
+          processedAt: new Date(),
+        });
+        return;
+      }
+    }
+
     if (!fileId) {
       if (!buffer) throw downloadError || new Error('The attachment was never stored, and WhatsApp media can only be downloaded when the message arrives.');
       fileId = await storeAttachmentFile({ buffer, attachment, messageRecord, source, integration, traceId });
@@ -792,7 +864,7 @@ async function runAttachmentEntry({ messageId, projectId, sourceId, attachment =
         senderJid: messageRecord.senderJid,
         senderName: messageRecord.senderName,
         senderPhoneNumber: messageRecord.senderPhoneNumber,
-        projectContext: { name: project.name, description: project.description, websiteUrl: project.websiteUrl },
+        projectContext,
         traceId,
       });
       chunkIds.push(...textResult.chunkIds.map(String));

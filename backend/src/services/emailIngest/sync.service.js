@@ -80,8 +80,14 @@ function isAutomatedEmail(parsed) {
   if (['bulk', 'list', 'junk'].includes(header('precedence'))) return true;
   const autoSubmitted = header('auto-submitted');
   if (autoSubmitted && autoSubmitted !== 'no') return true;
-  return parsed.headers?.has('x-autoreply') || parsed.headers?.has('x-autorespond');
+  if (parsed.headers?.has('x-autoreply') || parsed.headers?.has('x-autorespond')) return true;
+  // Receipts, alerts and newsletters from many services (food delivery, rides,
+  // payments, SaaS notifications) carry none of the headers above, so the
+  // sender address is checked too.
+  return AUTOMATED_SENDER.test(String(addressList(parsed.from)[0]?.address || '').split('@')[0]);
 }
+
+const AUTOMATED_SENDER = /(^|[-_.+])(no-?reply|do-?not-?reply|donotreply)([-_.+]|$)|^(newsletters?|news|notifications?|notify|alerts?|mailer|mailer-daemon|bounces?|invoices?|receipts?|billing|statements?|digest|marketing|promotions?|offers?)([-_.+]|$)/i;
 
 // Replies quote the whole thread below the new text. Only the new part is
 // ingested; earlier messages were already evaluated when they arrived. A

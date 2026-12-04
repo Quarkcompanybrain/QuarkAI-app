@@ -6,6 +6,7 @@ const Integration = require('../../models/Integration');
 const Project = require('../../models/Project');
 const File = require('../../models/File');
 const { decideAndStore } = require('../memory/ingest.service');
+const { buildProjectContext } = require('../memory/projectContext');
 const { splitFileIntoChunks } = require('../memory/split.service');
 const { processFile } = require('../processing/processFile');
 const { isAiPaused, nextRetry, shouldReport } = require('../../utils/aiErrors');
@@ -52,7 +53,7 @@ ${body || '(no body text)'}`;
 }
 
 async function ingestEmailForProject({ email, source, integration, project, traceId }) {
-  const projectContext = { name: project.name, description: project.description, websiteUrl: project.websiteUrl };
+  const projectContext = await buildProjectContext(project, { integrationId: integration._id });
   const metadata = {
     isEmail: true,
     integrationId: integration._id,

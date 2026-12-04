@@ -53,6 +53,13 @@ const whatsappMessageSchema = new Schema(
     },
     hasIngestedMemory: { type: Boolean, default: false },
     projectIngestions: { type: [projectIngestionSchema], default: [] },
+    // For a chat linked to several projects: the one project this message is
+    // about (null = none of them), decided once by services/memory/routing.js
+    // so every project's ingestion agrees.
+    routing: {
+      projectId: { type: Schema.Types.ObjectId, ref: 'Project', default: null },
+      decidedAt: { type: Date, default: null },
+    },
     // Set only on messages from chats no project uses; a TTL index deletes
     // them at this time. Linking the chat to a project clears it.
     expiresAt: { type: Date, default: null },

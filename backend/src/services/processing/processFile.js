@@ -6,6 +6,7 @@ const { getObjectBuffer } = require('../storage/s3.service');
 const { resolveHandler } = require('../file_handlers/registry');
 const { splitFileIntoChunks } = require('../memory/split.service');
 const { decideAndStore } = require('../memory/ingest.service');
+const { buildProjectContext } = require('../memory/projectContext');
 const { isAiPaused, nextRetry, shouldReport } = require('../../utils/aiErrors');
 
 const PROCESSING_LEASE_MS = 15 * 60 * 1000;
@@ -69,6 +70,11 @@ async function processFile(fileId, { traceId = randomUUID() } = {}) {
     let editedCount = 0;
     const chunkIds = [];
     const project = file.projectId ? await Project.findById(file.projectId).select('name description websiteUrl').lean() : null;
+    // Attachments from a WhatsApp chat or mailbox shared by several projects need to know who else reads it.
+    const projectContext = await buildProjectContext(project, {
+      integrationId: file.sourceType === 'whatsapp' ? file.whatsapp?.integrationId : file.sourceType === 'email' ? file.email?.integrationId : null,
+      chatJid: file.sourceType === 'whatsapp' ? file.whatsapp?.chatJid : null,
+    });
 
     for (const [index, text] of candidateChunks.entries()) {
       const outcome = await decideAndStore({
@@ -94,7 +100,7 @@ async function processFile(fileId, { traceId = randomUUID() } = {}) {
               }
             : {}),
         },
-        projectContext: project ? { name: project.name, description: project.description, websiteUrl: project.websiteUrl } : null,
+        projectContext,
       });
       if (outcome.action === 'saved') savedCount++;
       if (outcome.action === 'edited') editedCount++;

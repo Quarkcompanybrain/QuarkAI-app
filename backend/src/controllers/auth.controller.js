@@ -92,14 +92,21 @@ const me = asyncHandler(async (req, res) => {
   if (!user) throw new ApiError(404, 'User not found.');
 
   const memberships = await OrgMembership.find({ userId: user._id }).populate('orgId', 'name');
-
-  res.json({
-    user: await serializeUser(user),
-    orgs: memberships.map((m) => ({
+  // A membership whose org was deleted has nothing to switch to.
+  const orgs = memberships
+    .filter((m) => m.orgId)
+    .map((m) => ({
       orgId: m.orgId._id,
       name: m.orgId.name,
       role: m.role,
-    })),
+    }));
+  const lastActive = orgs.find((org) => String(org.orgId) === String(user.lastActiveOrgId));
+
+  res.json({
+    user: await serializeUser(user),
+    orgs,
+    // The org the user last switched to, so a reload or new tab reopens it.
+    activeOrgId: lastActive ? lastActive.orgId : orgs[0]?.orgId || null,
   });
 });
 

@@ -26,7 +26,14 @@ export function SessionBoot({ children }: { children: ReactNode }) {
       .then((res) => {
         setSession({ token: localStorage.getItem('quark_token') || '', user: res.user });
         setOrgs(res.orgs);
-        if (!activeOrg && res.orgs[0]) setActiveOrg({ orgId: res.orgs[0].orgId, role: res.orgs[0].role });
+        // Keep the org this tab was in (set by a switch or an accepted invite),
+        // else the one the user last switched to; only then the first.
+        const wanted = activeOrg?.orgId || localStorage.getItem('quark_active_org');
+        const current =
+          res.orgs.find((org) => org.orgId === wanted) ||
+          res.orgs.find((org) => org.orgId === res.activeOrgId) ||
+          res.orgs[0];
+        if (current) setActiveOrg({ orgId: current.orgId, role: current.role });
       })
       .catch(() => {
         // A failed /me call must never be treated as a user with no orgs.

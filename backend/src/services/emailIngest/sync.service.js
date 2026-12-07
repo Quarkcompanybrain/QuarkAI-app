@@ -9,6 +9,7 @@ const EmailMessage = require('../../models/EmailMessage');
 const { uploadBuffer } = require('../storage/s3.service');
 const { SUPPORTED_MIME_TYPES } = require('../file_handlers/registry');
 const { decryptJson } = require('../../utils/crypto');
+const { GENERATED_HEADER } = require('../email/mailer');
 const { createClient, friendlyImapError } = require('./imap');
 const { processDueEmails } = require('./ingest.service');
 const env = require('../../config/env');
@@ -75,6 +76,8 @@ function isAutomatedEmail(parsed) {
     const value = parsed.headers?.get(name);
     return value == null ? null : String(typeof value === 'object' ? value.value ?? value.text ?? '' : value).toLowerCase();
   };
+  // Quark's own emails (daily brief, invites, OTPs) must never become memory.
+  if (parsed.headers?.has(GENERATED_HEADER.toLowerCase())) return true;
   // mailparser folds List-Id, List-Unsubscribe, etc. into one structured `list` header.
   if (parsed.headers?.has('list') || parsed.headers?.has('list-unsubscribe') || parsed.headers?.has('list-id')) return true;
   if (['bulk', 'list', 'junk'].includes(header('precedence'))) return true;

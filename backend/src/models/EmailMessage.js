@@ -1,11 +1,10 @@
 const { Schema, model } = require('mongoose');
+const { routingSchema } = require('./routingSchema');
 
-// Per-project ingestion state for one email. Each project linked to the
-// mailbox evaluates the email independently, like WhatsApp messages.
+// Ingestion state for one email in the project it was routed to.
 const projectIngestionSchema = new Schema(
   {
     projectId: { type: Schema.Types.ObjectId, ref: 'Project', required: true },
-    sourceId: { type: Schema.Types.ObjectId, ref: 'ProjectSource', required: true },
     status: { type: String, enum: ['pending', 'processing', 'skipped', 'ingested', 'partial', 'failed'], required: true },
     reason: { type: String, default: null },
     memoryChunkIds: [{ type: Schema.Types.ObjectId, ref: 'Chunk' }],
@@ -33,8 +32,8 @@ const attachmentSchema = new Schema(
   { _id: false }
 );
 
-// One durable record per email in a linked mailbox. Only mailboxes linked to
-// at least one project are fetched, so unlinked mail never reaches the DB.
+// One durable record per email in a connected mailbox. Mail is fetched only
+// while the mailbox owner belongs to at least one project.
 const emailMessageSchema = new Schema(
   {
     integrationId: { type: Schema.Types.ObjectId, ref: 'Integration', required: true },
@@ -58,6 +57,8 @@ const emailMessageSchema = new Schema(
     ingestionStatus: { type: String, enum: ['pending', 'processed', 'partial', 'failed'], default: 'pending' },
     hasIngestedMemory: { type: Boolean, default: false },
     projectIngestions: { type: [projectIngestionSchema], default: [] },
+    // The one project this email is about, among its connector owner's projects.
+    routing: { type: routingSchema(), default: () => ({}) },
   },
   { timestamps: true }
 );
@@ -68,5 +69,6 @@ emailMessageSchema.index({ integrationId: 1, messageId: 1 }, { unique: true });
 emailMessageSchema.index({ integrationId: 1, threadKey: 1, sentAt: -1 });
 emailMessageSchema.index({ 'projectIngestions.status': 1, 'projectIngestions.nextAttemptAt': 1 });
 emailMessageSchema.index({ 'projectIngestions.projectId': 1, createdAt: -1 });
+emailMessageSchema.index({ 'routing.status': 1, sentAt: 1 });
 
 module.exports = model('EmailMessage', emailMessageSchema);

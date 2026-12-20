@@ -8,6 +8,9 @@ const userSchema = new Schema(
     name: { type: String, default: '' },
     avatarKey: { type: String, default: null }, // S3 key; signed URL generated on read
     lastActiveOrgId: { type: Schema.Types.ObjectId, ref: 'Org', default: null },
+    // The daily brief is opt-in: only users who turn this on get it, for the
+    // projects they are members of.
+    dailyReportOptIn: { type: Boolean, default: false },
   },
   { timestamps: true }
 );

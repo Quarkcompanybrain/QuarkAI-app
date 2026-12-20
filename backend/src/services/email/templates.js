@@ -145,7 +145,7 @@ function dailyReportEmail({ orgName, reportDateLabel, appUrl, stats, topItems, p
             </td>
           </tr>
         </table>
-        <p style="margin:16px 0 0;font-size:12px;line-height:18px;color:#A3A3A3;">You're receiving this because you're an admin of ${escapeHtml(orgName)}. Summaries are AI-generated from your projects' knowledge base and may contain mistakes.</p>
+        <p style="margin:16px 0 0;font-size:12px;line-height:18px;color:#A3A3A3;">You're receiving this because you turned on the daily brief for your projects in ${escapeHtml(orgName)}. <a href="${escapeHtml(`${appUrl}/profile`)}" style="color:#A3A3A3;">Turn it off</a> in your profile. Summaries are AI-generated from your projects' knowledge base and may contain mistakes.</p>
       `,
     }),
   };

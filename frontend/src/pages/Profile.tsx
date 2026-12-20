@@ -24,13 +24,27 @@ export function Profile() {
     setSaved(false);
     setSaving(true);
     try {
-      const res = await authApi.updateProfile(name);
+      const res = await authApi.updateProfile({ name });
       setUser(res.user);
       setSaved(true);
     } catch (err) {
       setError(err instanceof ApiRequestError ? err.message : 'Something went wrong.');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const [savingBrief, setSavingBrief] = useState(false);
+  const handleDailyBrief = async (dailyReportOptIn: boolean) => {
+    setError(null);
+    setSavingBrief(true);
+    try {
+      const res = await authApi.updateProfile({ dailyReportOptIn });
+      setUser(res.user);
+    } catch (err) {
+      setError(err instanceof ApiRequestError ? err.message : 'Could not update your email settings.');
+    } finally {
+      setSavingBrief(false);
     }
   };
 
@@ -99,6 +113,35 @@ export function Profile() {
           </form>
           <ErrorBanner message={error} />
           {saved && <p className="mt-3 text-sm text-magenta-600">Saved.</p>}
+        </Card>
+
+        <Card>
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <h2 className="font-display text-lg font-semibold text-ink">Daily brief</h2>
+              <p className="mt-1 text-sm text-neutral-500">
+                A short email each morning with what needs your attention and a few lines per project. It covers only the projects you're a member of.
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={Boolean(user?.dailyReportOptIn)}
+              aria-label="Email me the daily brief"
+              disabled={savingBrief}
+              onClick={() => handleDailyBrief(!user?.dailyReportOptIn)}
+              className={`relative mt-1 inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-60 ${
+                user?.dailyReportOptIn ? 'bg-magenta-500' : 'bg-neutral-200'
+              }`}
+            >
+              <span
+                className={`inline-block h-5 w-5 rounded-full bg-white shadow-sm transition-transform ${
+                  user?.dailyReportOptIn ? 'translate-x-5' : 'translate-x-0.5'
+                }`}
+              />
+            </button>
+          </div>
+          <p className="mt-3 text-xs text-neutral-400">{user?.dailyReportOptIn ? 'On: you will get the brief by email.' : 'Off: you will not get the brief.'}</p>
         </Card>
       </div>
     </div>

@@ -22,9 +22,16 @@ function normalizeWebsiteUrl(value) {
   }
 }
 
+const MAX_PROJECTS_PER_USER = 10;
+
 const createProject = asyncHandler(async (req, res) => {
   const { name, description = '', websiteUrl = '' } = req.body;
   if (!name) throw new ApiError(400, 'name is required.');
+  // Deleted projects don't count (soft-deleted ones are excluded from find/count).
+  const created = await Project.countDocuments({ orgId: req.org.id, createdBy: req.user.id });
+  if (created >= MAX_PROJECTS_PER_USER) {
+    throw new ApiError(409, `You can create up to ${MAX_PROJECTS_PER_USER} projects in an organization. Delete one you no longer need to create another.`);
+  }
 
   const project = await Project.create({
     name,

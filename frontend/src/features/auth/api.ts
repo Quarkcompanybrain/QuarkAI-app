@@ -19,7 +19,7 @@ export const authApi = {
 
   switchOrg: (orgId: string) => api.post<AuthResponse>('/auth/switch-org', { orgId }),
 
-  updateProfile: (name: string) => api.patch<{ user: User }>('/auth/me', { name }),
+  updateProfile: (changes: { name?: string; dailyReportOptIn?: boolean }) => api.patch<{ user: User }>('/auth/me', changes),
 
   uploadAvatar: (file: File) => {
     const form = new FormData();

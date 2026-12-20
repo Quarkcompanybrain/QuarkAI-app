@@ -1,6 +1,6 @@
 const Sentry = require('@sentry/node');
 const { randomUUID } = require('crypto');
-const ProjectSource = require('../../models/ProjectSource');
+const { v4: uuidv4 } = require('uuid');
 const Project = require('../../models/Project');
 const Integration = require('../../models/Integration');
 const File = require('../../models/File');
@@ -9,10 +9,10 @@ const WhatsAppMessage = require('../../models/WhatsAppMessage');
 const WhatsAppIngestionBatch = require('../../models/WhatsAppIngestionBatch');
 const { decideAndStore } = require('../memory/ingest.service');
 const { buildProjectContext, accountOwnerName } = require('../memory/projectContext');
-const { routeSharedChatMessages } = require('../memory/routing');
+const { candidateProjects, canFeedProject, routeChatMessages } = require('../memory/routing');
 const { replyChains, formatReplyChain } = require('../memory/replyContext');
 const { splitFileIntoChunks } = require('../memory/split.service');
-const { buildKey, uploadBuffer } = require('../storage/s3.service');
+const { uploadBuffer } = require('../storage/s3.service');
 const { processFile } = require('../processing/processFile');
 const { SUPPORTED_MIME_TYPES } = require('../file_handlers/registry');
 const { normalizeMessageContent } = require('baileys');
@@ -110,114 +110,6 @@ async function messageCandidates(text, traceId) {
   return text.length <= MAX_UNSPLIT_MESSAGE_LENGTH ? [text] : splitFileIntoChunks({ kind: 'text', text }, 'WhatsApp message', { traceId });
 }
 
-async function ingestTextForProject({ messageRecord, source, integration, text, senderJid, senderName, senderPhoneNumber, projectContext, traceId }) {
-  const candidates = await messageCandidates(text, traceId);
-  const chunkIds = [];
-  let skippedCount = 0;
-  for (const [chunkIndex, candidate] of candidates.entries()) {
-    const outcome = await decideAndStore({
-      orgId: source.orgId,
-      projectId: source.projectId,
-      ownerId: integration.userId,
-      sourceType: 'whatsapp',
-      text: candidate,
-      projectContext,
-      metadata: {
-        integrationId: integration._id,
-        chatJid: source.chatJid,
-        chatName: source.chatName || messageRecord.chatName,
-        sender: senderJid,
-        senderName,
-        senderPhoneNumber,
-        fromMe: messageRecord.fromMe,
-        ownerName: messageRecord.fromMe ? await accountOwnerName(integration.userId) : undefined,
-        replyTo: messageRecord.quotedMessageId ? formatReplyChain((await replyChains([messageRecord])).get(String(messageRecord._id)), await accountOwnerName(integration.userId)) || null : undefined,
-        sourceMessageId: messageRecord._id,
-        whatsappMessageId: messageRecord.messageId,
-        messageTimestamp: messageRecord.sentAt,
-        chunkIndex,
-        traceId,
-      },
-    });
-    if (outcome.action === 'skipped') skippedCount++;
-    if (outcome.chunkId) chunkIds.push(outcome.chunkId);
-  }
-  return { chunkIds, skippedCount, totalCount: candidates.length };
-}
-
-// WhatsApp media can only be downloaded while the live message event is at
-// hand, so each project's copy is stored as a File first; a retry reprocesses
-// that File instead of downloading again.
-async function storeAttachmentFile({ buffer, attachment, messageRecord, source, integration, traceId }) {
-  const filename = attachmentFilename(attachment, messageRecord.sentAt);
-  const key = buildKey({ orgId: source.orgId, projectId: source.projectId, ownerId: integration.userId, filename });
-  await uploadBuffer({ key, buffer, mimeType: attachment.mimeType });
-  const file = await File.create({
-    orgId: source.orgId,
-    projectId: source.projectId,
-    ownerId: integration.userId,
-    s3Key: key,
-    filename,
-    mimeType: attachment.mimeType,
-    sizeBytes: buffer.length,
-    sourceType: 'whatsapp',
-    whatsapp: {
-      integrationId: integration._id,
-      sourceMessageId: messageRecord._id,
-      chatJid: source.chatJid,
-      chatName: source.chatName || messageRecord.chatName,
-      sender: messageRecord.senderJid,
-      senderName: messageRecord.senderName,
-      senderPhoneNumber: messageRecord.senderPhoneNumber,
-      fromMe: messageRecord.fromMe,
-      messageTimestamp: messageRecord.sentAt,
-    },
-  });
-  Sentry.logger.info('WhatsApp attachment stored for AI processing', { traceId, fileId: String(file._id), attachment, messageId: messageRecord.messageId, projectId: String(source.projectId) });
-  return file._id;
-}
-
-function batchGroupKey({ integrationId, chatJid, projectId, sourceId }) {
-  return [integrationId, chatJid, projectId, sourceId].map(String).join('|');
-}
-
-async function acquireBatchLease(group) {
-  const key = batchGroupKey(group);
-  const lockId = randomUUID();
-  const now = new Date();
-  try {
-    const lease = await WhatsAppIngestionBatch.findOneAndUpdate(
-      { key, $or: [{ lockedUntil: null }, { lockedUntil: { $lte: now } }] },
-      { $set: { lockId, lockedUntil: new Date(Date.now() + BATCH_CLAIM_MS) } },
-      { new: true, upsert: true, setDefaultsOnInsert: true }
-    ).lean();
-    return lease?.lockId === lockId ? lockId : null;
-  } catch (err) {
-    // Two PM2 processes can race to create the first lease document. The
-    // unique key makes one winner; the other simply tries again on the next poll.
-    if (err?.code === 11000) return null;
-    throw err;
-  }
-}
-
-async function releaseBatchLease(group, lockId) {
-  if (!lockId) return;
-  await WhatsAppIngestionBatch.updateOne(
-    { key: batchGroupKey(group), lockId },
-    { $set: { lockId: null, lockedUntil: null, lastCompletedAt: new Date() } }
-  );
-}
-
-function pendingProjectIngestionFilter(group, now = new Date()) {
-  return {
-    projectId: group.projectId,
-    sourceId: group.sourceId,
-    status: 'pending',
-    batchEligible: true,
-    $or: [{ nextAttemptAt: null }, { nextAttemptAt: { $lte: now } }],
-  };
-}
-
 /**
  * WhatsApp mentions arrive as "@<number>" (a phone number or an anonymous
  * LID). Map each to the participant's name where the chat has seen them
@@ -277,19 +169,311 @@ async function refreshMessageIngestionSummary(messageId) {
   );
 }
 
+async function ingestTextForProject({ messageRecord, project, integration, text, projectContext, traceId }) {
+  const candidates = await messageCandidates(text, traceId);
+  const chunkIds = [];
+  let skippedCount = 0;
+  const ownerName = await accountOwnerName(integration.userId);
+  const replyTo = messageRecord.quotedMessageId ? formatReplyChain((await replyChains([messageRecord])).get(String(messageRecord._id)), ownerName) || null : undefined;
+  for (const [chunkIndex, candidate] of candidates.entries()) {
+    const outcome = await decideAndStore({
+      orgId: project.orgId,
+      projectId: project._id,
+      ownerId: integration.userId,
+      sourceType: 'whatsapp',
+      text: candidate,
+      projectContext,
+      metadata: {
+        integrationId: integration._id,
+        chatJid: messageRecord.chatJid,
+        chatName: messageRecord.chatName,
+        sender: messageRecord.senderJid,
+        senderName: messageRecord.senderName,
+        senderPhoneNumber: messageRecord.senderPhoneNumber,
+        fromMe: messageRecord.fromMe,
+        ownerName: messageRecord.fromMe ? ownerName : undefined,
+        replyTo,
+        sourceMessageId: messageRecord._id,
+        whatsappMessageId: messageRecord.messageId,
+        messageTimestamp: messageRecord.sentAt,
+        chunkIndex,
+        traceId,
+      },
+    });
+    if (outcome.action === 'skipped') skippedCount++;
+    if (outcome.chunkId) chunkIds.push(outcome.chunkId);
+  }
+  return { chunkIds, skippedCount, totalCount: candidates.length };
+}
+
+// WhatsApp media can only be downloaded while the live message event is at
+// hand, so it is uploaded once when the message arrives; the project the
+// message is routed to then gets a File pointing at that upload.
+async function uploadAttachment({ buffer, attachment, integrationId, sentAt }) {
+  const filename = attachmentFilename(attachment, sentAt);
+  const s3Key = `integrations/${integrationId}/whatsapp/${uuidv4()}-${filename}`;
+  await uploadBuffer({ key: s3Key, buffer, mimeType: attachment.mimeType });
+  return { s3Key, filename, mimeType: attachment.mimeType, sizeBytes: buffer.length };
+}
+
+async function createAttachmentFile({ messageRecord, project, integration, traceId }) {
+  const { attachment } = messageRecord;
+  const file = await File.create({
+    orgId: project.orgId,
+    projectId: project._id,
+    ownerId: integration.userId,
+    s3Key: attachment.s3Key,
+    filename: attachment.filename,
+    mimeType: attachment.mimeType,
+    sizeBytes: attachment.sizeBytes || 0,
+    sourceType: 'whatsapp',
+    whatsapp: {
+      integrationId: integration._id,
+      sourceMessageId: messageRecord._id,
+      chatJid: messageRecord.chatJid,
+      chatName: messageRecord.chatName,
+      sender: messageRecord.senderJid,
+      senderName: messageRecord.senderName,
+      senderPhoneNumber: messageRecord.senderPhoneNumber,
+      fromMe: messageRecord.fromMe,
+      messageTimestamp: messageRecord.sentAt,
+    },
+  });
+  Sentry.logger.info('WhatsApp attachment filed for AI processing', { traceId, fileId: String(file._id), messageId: messageRecord.messageId, projectId: String(project._id) });
+  return file._id;
+}
+
+// Two kinds of per-chat work share one lease collection: routing a chat's new
+// messages ("route|integration|chat") and ingesting what was routed to one
+// project ("integration|chat|project").
+function routingKey({ integrationId, chatJid }) {
+  return ['route', integrationId, chatJid].map(String).join('|');
+}
+
+function batchGroupKey({ integrationId, chatJid, projectId }) {
+  return [integrationId, chatJid, projectId].map(String).join('|');
+}
+
+async function acquireLease(key) {
+  const lockId = randomUUID();
+  const now = new Date();
+  try {
+    const lease = await WhatsAppIngestionBatch.findOneAndUpdate(
+      { key, $or: [{ lockedUntil: null }, { lockedUntil: { $lte: now } }] },
+      { $set: { lockId, lockedUntil: new Date(Date.now() + BATCH_CLAIM_MS) } },
+      { new: true, upsert: true, setDefaultsOnInsert: true }
+    ).lean();
+    return lease?.lockId === lockId ? lockId : null;
+  } catch (err) {
+    // Two PM2 processes can race to create the first lease document. The
+    // unique key makes one winner; the other simply tries again on the next poll.
+    if (err?.code === 11000) return null;
+    throw err;
+  }
+}
+
+async function releaseLease(key, lockId) {
+  if (!lockId) return;
+  await WhatsAppIngestionBatch.updateOne({ key, lockId }, { $set: { lockId: null, lockedUntil: null, lastCompletedAt: new Date() } });
+}
+
+function scheduleOnce(key, delayMs, run, pipeline) {
+  if (batchTimers.has(key)) return;
+  const timer = setTimeout(() => {
+    batchTimers.delete(key);
+    run().catch((err) => Sentry.captureException(err, { tags: { pipeline }, extra: { key } }));
+  }, Math.max(250, delayMs));
+  timer.unref?.();
+  batchTimers.set(key, timer);
+}
+
+function clearScheduled(key) {
+  const timer = batchTimers.get(key);
+  if (timer) {
+    clearTimeout(timer);
+    batchTimers.delete(key);
+  }
+}
+
+function dueFilter(now = new Date()) {
+  return { $or: [{ nextAttemptAt: null }, { nextAttemptAt: { $lte: now } }] };
+}
+
+function dueRouting(now = new Date()) {
+  return { 'routing.status': 'pending', $or: [{ 'routing.nextAttemptAt': null }, { 'routing.nextAttemptAt': { $lte: now } }] };
+}
+
+function pendingProjectIngestionFilter(group, now = new Date()) {
+  return { projectId: group.projectId, status: 'pending', batchEligible: true, ...dueFilter(now) };
+}
+
+// ── Routing ────────────────────────────────────────────────────────────────
+
+function scheduleRouting(group, delayMs = env.whatsappIngestionBatchWindowMs) {
+  scheduleOnce(routingKey(group), delayMs, () => processRoutingGroup(group, { force: true }), 'whatsapp_routing_timer');
+}
+
+/**
+ * Claims a chat's messages that wait for routing, oldest first. Like text
+ * batching, a quiet chat waits for the batch window so neighbouring messages
+ * are routed together with their context.
+ */
+async function claimRoutingBatch(group, { force = false } = {}) {
+  const candidates = await WhatsAppMessage.find({ integrationId: group.integrationId, chatJid: group.chatJid, ...dueRouting() })
+    .sort({ sentAt: 1, _id: 1 })
+    .limit(env.whatsappIngestionBatchMaxMessages)
+    .lean();
+  const messages = [];
+  let chars = 0;
+  for (const candidate of candidates) {
+    const length = (candidate.content || '').length + 100;
+    if (messages.length > 0 && chars + length > env.whatsappIngestionBatchMaxChars) break;
+    messages.push(candidate);
+    chars += length;
+  }
+  if (!messages.length) return null;
+
+  const ageMs = Date.now() - new Date(messages[0].createdAt || messages[0].sentAt).getTime();
+  if (!force && messages.length < env.whatsappIngestionBatchMaxMessages && ageMs < env.whatsappIngestionBatchWindowMs) {
+    scheduleRouting(group, env.whatsappIngestionBatchWindowMs - ageMs);
+    return null;
+  }
+
+  const claimId = randomUUID();
+  const claimed = [];
+  for (const message of messages) {
+    const updated = await WhatsAppMessage.findOneAndUpdate(
+      { _id: message._id, ...dueRouting() },
+      { $set: { 'routing.status': 'routing', 'routing.claimId': claimId, 'routing.claimExpiresAt': new Date(Date.now() + BATCH_CLAIM_MS) }, $inc: { 'routing.attempts': 1 } },
+      { new: true }
+    ).lean();
+    if (updated) claimed.push(updated);
+  }
+  return claimed.length ? { claimId, messages: claimed } : null;
+}
+
+/** Records where one claimed message goes. Text waits for its project's batch; an attachment is claimed for immediate processing. */
+async function applyMessageRoute(message, claimId, projectId, reason = null) {
+  const now = new Date();
+  const isAttachment = Boolean(message.attachment?.s3Key);
+  const result = await WhatsAppMessage.updateOne(
+    { _id: message._id, 'routing.claimId': claimId },
+    {
+      $set: {
+        'routing.status': projectId ? 'routed' : 'none',
+        'routing.projectId': projectId || null,
+        'routing.decidedAt': now,
+        'routing.reason': projectId ? null : reason || 'Not about any of the owner’s projects.',
+        'routing.claimId': null,
+        'routing.claimExpiresAt': null,
+        'routing.nextAttemptAt': null,
+        ingestionStatus: projectId ? 'pending' : 'processed',
+      },
+      ...(projectId
+        ? {
+            $push: {
+              projectIngestions: isAttachment
+                ? { projectId, status: 'processing', batchEligible: false, attempts: 1, processingStartedAt: now, processingExpiresAt: new Date(now.getTime() + ATTACHMENT_CLAIM_MS) }
+                : { projectId, status: 'pending', batchEligible: true },
+            },
+          }
+        : {}),
+    }
+  );
+  return result.modifiedCount > 0;
+}
+
+async function retryRouting(messages, claimId, err) {
+  const reason = err.message?.slice(0, 500) || 'Routing failed.';
+  await Promise.all(messages.map((message) => {
+    const retry = nextRetry(err, message.routing?.attempts || 1);
+    return WhatsAppMessage.updateOne(
+      { _id: message._id, 'routing.claimId': claimId },
+      {
+        $set: {
+          'routing.status': retry ? 'pending' : 'failed',
+          'routing.reason': reason,
+          'routing.claimId': null,
+          'routing.claimExpiresAt': null,
+          'routing.nextAttemptAt': retry?.at || null,
+          ...(retry ? {} : { ingestionStatus: 'failed' }),
+        },
+        ...(retry && !retry.countsAsAttempt ? { $inc: { 'routing.attempts': -1 } } : {}),
+      }
+    );
+  }));
+}
+
+/**
+ * Routes a readable chat's new messages among the account owner's projects
+ * (one model call per batch), then starts each project's ingestion.
+ */
+async function processRoutingGroup(group, { force = false } = {}) {
+  const key = routingKey(group);
+  clearScheduled(key);
+  const leaseId = await acquireLease(key);
+  if (!leaseId) return;
+  const traceId = randomUUID();
+  const textProjects = new Set();
+  const attachmentEntries = [];
+  let claimed = null;
+  try {
+    if (isAiPaused()) return;
+    claimed = await claimRoutingBatch(group, { force });
+    if (!claimed) return;
+    const { claimId, messages } = claimed;
+
+    const integration = await Integration.findById(group.integrationId).lean();
+    const projects = integration ? await candidateProjects(integration.userId) : [];
+    if (!projects.length) {
+      const reason = integration ? 'The account owner is not a member of any project.' : 'WhatsApp integration is no longer available.';
+      await Promise.all(messages.map((message) => applyMessageRoute(message, claimId, null, reason)));
+      return;
+    }
+
+    const ownerName = await accountOwnerName(integration.userId);
+    const routes = await routeChatMessages({ messages, projects, ownerName, traceId });
+    for (const message of messages) {
+      const projectId = routes.get(String(message._id)) || null;
+      const applied = await applyMessageRoute(message, claimId, projectId);
+      if (!applied || !projectId) continue;
+      if (message.attachment?.s3Key) attachmentEntries.push({ messageId: message._id, projectId });
+      else textProjects.add(projectId);
+    }
+    Sentry.logger.info('WhatsApp chat batch routed', {
+      traceId,
+      group,
+      routed: messages.map((message) => ({ id: String(message._id), projectId: routes.get(String(message._id)) || null })),
+    });
+  } catch (err) {
+    if (claimed?.messages?.length) {
+      await retryRouting(claimed.messages, claimed.claimId, err);
+      if (shouldReport(err)) Sentry.captureException(err, { tags: { pipeline: 'whatsapp_routing' }, extra: { traceId, group, count: claimed.messages.length } });
+    } else {
+      Sentry.captureException(err, { tags: { pipeline: 'whatsapp_routing_claim' }, extra: { group } });
+    }
+  } finally {
+    await releaseLease(key, leaseId);
+    scheduleRouting(group);
+  }
+
+  for (const projectId of textProjects) {
+    processTextBatchGroup({ ...group, projectId }, { force: true }).catch((err) => {
+      Sentry.captureException(err, { tags: { pipeline: 'whatsapp_text_batch_after_routing' }, extra: { group, projectId } });
+    });
+  }
+  for (const entry of attachmentEntries) {
+    runAttachmentEntry({ ...entry, traceId }).catch((err) => {
+      Sentry.captureException(err, { tags: { pipeline: 'whatsapp_attachment_after_routing' }, extra: { ...entry } });
+    });
+  }
+}
+
+// ── Text ingestion per project ─────────────────────────────────────────────
+
 async function completeBatchEntry(messageId, group, batchId, { status, reason, chunkIds = [] }) {
   const result = await WhatsAppMessage.updateOne(
-    {
-      _id: messageId,
-      projectIngestions: {
-        $elemMatch: {
-          projectId: group.projectId,
-          sourceId: group.sourceId,
-          status: 'processing',
-          batchId,
-        },
-      },
-    },
+    { _id: messageId, projectIngestions: { $elemMatch: { projectId: group.projectId, status: 'processing', batchId } } },
     {
       $set: {
         'projectIngestions.$.status': status,
@@ -305,8 +489,8 @@ async function completeBatchEntry(messageId, group, batchId, { status, reason, c
   if (result.modifiedCount) await refreshMessageIngestionSummary(messageId);
 }
 
-function projectIngestionFor(message, group) {
-  return message.projectIngestions?.find((entry) => String(entry.projectId) === String(group.projectId) && String(entry.sourceId) === String(group.sourceId));
+function projectIngestionFor(message, projectId) {
+  return message.projectIngestions?.find((entry) => String(entry.projectId) === String(projectId));
 }
 
 // Every message in a failed batch either goes back to pending for a later
@@ -316,24 +500,14 @@ async function retryBatchEntries(messages, group, batchId, err) {
   const reason = err.message?.slice(0, 500) || 'Batch ingestion failed.';
   await Promise.all(messages.map(async (message) => {
     // `message` is the pre-claim snapshot; the claim added one attempt.
-    const attempts = (projectIngestionFor(message, group)?.attempts || 0) + 1;
+    const attempts = (projectIngestionFor(message, group.projectId)?.attempts || 0) + 1;
     const retry = nextRetry(err, attempts);
     if (!retry) {
       await completeBatchEntry(message._id, group, batchId, { status: 'failed', reason });
       return;
     }
     await WhatsAppMessage.updateOne(
-      {
-        _id: message._id,
-        projectIngestions: {
-          $elemMatch: {
-            projectId: group.projectId,
-            sourceId: group.sourceId,
-            status: 'processing',
-            batchId,
-          },
-        },
-      },
+      { _id: message._id, projectIngestions: { $elemMatch: { projectId: group.projectId, status: 'processing', batchId } } },
       {
         $set: {
           'projectIngestions.$.status': 'pending',
@@ -350,26 +524,15 @@ async function retryBatchEntries(messages, group, batchId, err) {
 }
 
 function scheduleTextBatch(group, delayMs = env.whatsappIngestionBatchWindowMs) {
-  const key = batchGroupKey(group);
-  if (batchTimers.has(key)) return;
-  const timer = setTimeout(() => {
-    batchTimers.delete(key);
-    processTextBatchGroup(group, { force: true }).catch((err) => {
-      Sentry.captureException(err, { tags: { pipeline: 'whatsapp_text_batch_timer' }, extra: { group } });
-    });
-  }, Math.max(250, delayMs));
-  timer.unref?.();
-  batchTimers.set(key, timer);
+  scheduleOnce(batchGroupKey(group), delayMs, () => processTextBatchGroup(group, { force: true }), 'whatsapp_text_batch_timer');
 }
 
 async function claimTextBatch(group, { force = false } = {}) {
-  const now = new Date();
-  const pendingFilter = pendingProjectIngestionFilter(group, now);
   const candidates = await WhatsAppMessage.find({
     integrationId: group.integrationId,
     chatJid: group.chatJid,
     content: { $type: 'string', $ne: '' },
-    projectIngestions: { $elemMatch: pendingFilter },
+    projectIngestions: { $elemMatch: pendingProjectIngestionFilter(group) },
   })
     .sort({ sentAt: 1, _id: 1 })
     .limit(env.whatsappIngestionBatchMaxMessages)
@@ -383,13 +546,12 @@ async function claimTextBatch(group, { force = false } = {}) {
     messages.push(candidate);
     chars += textLength;
   }
-  if (!messages.length) return [];
+  if (!messages.length) return null;
 
-  const firstCreatedAt = messages[0].createdAt || messages[0].sentAt;
-  const ageMs = Date.now() - new Date(firstCreatedAt).getTime();
+  const ageMs = Date.now() - new Date(messages[0].createdAt || messages[0].sentAt).getTime();
   if (!force && messages.length < env.whatsappIngestionBatchMaxMessages && ageMs < env.whatsappIngestionBatchWindowMs) {
     scheduleTextBatch(group, env.whatsappIngestionBatchWindowMs - ageMs);
-    return [];
+    return null;
   }
 
   const batchId = randomUUID();
@@ -397,10 +559,7 @@ async function claimTextBatch(group, { force = false } = {}) {
   const claimed = [];
   for (const message of messages) {
     const updated = await WhatsAppMessage.findOneAndUpdate(
-      {
-        _id: message._id,
-        projectIngestions: { $elemMatch: pendingProjectIngestionFilter(group, new Date()) },
-      },
+      { _id: message._id, projectIngestions: { $elemMatch: pendingProjectIngestionFilter(group) } },
       {
         $set: {
           'projectIngestions.$.status': 'processing',
@@ -425,69 +584,50 @@ async function claimTextBatch(group, { force = false } = {}) {
       characters: claimed.reduce((total, message) => total + message.content.length, 0),
     });
   }
-  return claimed.length ? { batchId, messages: claimed } : [];
+  return claimed.length ? { batchId, messages: claimed } : null;
 }
 
 async function processTextBatchGroup(group, { force = false } = {}) {
-  const timer = batchTimers.get(batchGroupKey(group));
-  if (timer) {
-    clearTimeout(timer);
-    batchTimers.delete(batchGroupKey(group));
-  }
-  const leaseId = await acquireBatchLease(group);
+  const key = batchGroupKey(group);
+  clearScheduled(key);
+  const leaseId = await acquireLease(key);
   if (!leaseId) return;
   let batchId = null;
   let messages = [];
   const traceId = randomUUID();
   try {
     const claimed = await claimTextBatch(group, { force });
-    if (!claimed?.messages?.length) return;
+    if (!claimed) return;
 
     ({ batchId, messages } = claimed);
-    const [source, integration, project] = await Promise.all([
-      ProjectSource.findOne({ _id: group.sourceId, integrationId: group.integrationId, chatJid: group.chatJid, projectId: group.projectId, sourceType: 'whatsapp' }).lean(),
+    const [integration, project] = await Promise.all([
       Integration.findById(group.integrationId).lean(),
-      Project.findById(group.projectId).select('name description websiteUrl').lean(),
+      Project.findById(group.projectId).select('name description websiteUrl orgId').lean(),
     ]);
-    if (!source || !integration || !project) {
-      const reason = !source ? 'WhatsApp source is no longer active.' : !integration ? 'WhatsApp integration is no longer available.' : 'Project is no longer available.';
+    const stillMember = integration && project ? await canFeedProject(integration.userId, project._id) : false;
+    if (!integration || !project || !stillMember) {
+      const reason = !integration ? 'WhatsApp integration is no longer available.' : !project ? 'Project is no longer available.' : 'The account owner is no longer a member of this project.';
       await Promise.all(messages.map((message) => completeBatchEntry(message._id, group, batchId, { status: 'skipped', reason })));
-      Sentry.logger.info('WhatsApp text batch skipped because its source is unavailable', { traceId, batchId, group, reason });
+      Sentry.logger.info('WhatsApp text batch skipped', { traceId, batchId, group, reason });
       return;
     }
 
     const ownerName = await accountOwnerName(integration.userId);
-    const projectContext = await buildProjectContext(project, { integrationId: integration._id, chatJid: group.chatJid });
-    // A group shared by several projects: keep only the messages about this
-    // project; the rest are filed under their own project or none.
-    if (projectContext.sharedWith.length) {
-      const routes = await routeSharedChatMessages({ messages, linkedProjects: projectContext.linkedProjects, ownerName, traceId });
-      const elsewhere = messages.filter((message) => routes.get(String(message._id)) !== String(project._id));
-      await Promise.all(elsewhere.map((message) => completeBatchEntry(message._id, group, batchId, {
-        status: 'skipped',
-        reason: routes.get(String(message._id)) ? 'About another project that shares this chat.' : 'Not about any project that shares this chat.',
-      })));
-      messages = messages.filter((message) => routes.get(String(message._id)) === String(project._id));
-      Sentry.logger.info('WhatsApp shared chat batch routed', { traceId, batchId, group, kept: messages.length, skipped: elsewhere.length });
-      if (!messages.length) return;
-    }
-
+    const projectContext = buildProjectContext(project, { routed: true });
+    const chains = await replyChains(messages);
+    // Names for @mentions in the batch and in the messages it replies to.
+    const mentionNames = await resolveMentionNames([...messages, ...[...chains.values()].flat()]);
     const outcome = await decideAndStore({
-      orgId: source.orgId,
-      projectId: source.projectId,
+      orgId: project.orgId,
+      projectId: project._id,
       ownerId: integration.userId,
       sourceType: 'whatsapp',
-      text: await (async () => {
-        const chains = await replyChains(messages);
-        // Names for @mentions in the batch and in the messages it replies to.
-        const mentionNames = await resolveMentionNames([...messages, ...[...chains.values()].flat()]);
-        return batchTranscript(messages, ownerName, mentionNames, chains);
-      })(),
+      text: batchTranscript(messages, ownerName, mentionNames, chains),
       projectContext,
       metadata: {
         integrationId: integration._id,
         chatJid: group.chatJid,
-        chatName: source.chatName || messages[0].chatName,
+        chatName: messages[messages.length - 1].chatName,
         sourceMessageId: messages[0]._id,
         batchMessageIds: messages.map((message) => String(message._id)),
         messageTimestamp: messages[messages.length - 1].sentAt,
@@ -532,87 +672,78 @@ async function processTextBatchGroup(group, { force = false } = {}) {
       Sentry.captureException(err, { tags: { pipeline: 'whatsapp_text_batch_claim' }, extra: { group } });
     }
   } finally {
-    await releaseBatchLease(group, leaseId);
+    await releaseLease(key, leaseId);
     // If more messages arrived while this batch was processing, start their
     // own coalescing window instead of leaving them pending until the poller.
     scheduleTextBatch(group);
   }
 }
 
-async function recoverExpiredBatchClaims() {
+// ── Worker ─────────────────────────────────────────────────────────────────
+
+async function recoverExpiredClaims() {
   const now = new Date();
-  const result = await WhatsAppMessage.updateMany(
-    { projectIngestions: { $elemMatch: { status: 'processing', processingExpiresAt: { $lte: now } } } },
-    {
-      $set: {
-        'projectIngestions.$[entry].status': 'pending',
-        'projectIngestions.$[entry].batchId': null,
-        'projectIngestions.$[entry].processingStartedAt': null,
-        'projectIngestions.$[entry].processingExpiresAt': null,
-        'projectIngestions.$[entry].nextAttemptAt': now,
-        'projectIngestions.$[entry].reason': 'Recovered after an interrupted batch worker.',
+  const [batches, routing] = await Promise.all([
+    WhatsAppMessage.updateMany(
+      { projectIngestions: { $elemMatch: { status: 'processing', processingExpiresAt: { $lte: now } } } },
+      {
+        $set: {
+          'projectIngestions.$[entry].status': 'pending',
+          'projectIngestions.$[entry].batchId': null,
+          'projectIngestions.$[entry].processingStartedAt': null,
+          'projectIngestions.$[entry].processingExpiresAt': null,
+          'projectIngestions.$[entry].nextAttemptAt': now,
+          'projectIngestions.$[entry].reason': 'Recovered after an interrupted worker.',
+        },
       },
-    },
-    { arrayFilters: [{ 'entry.status': 'processing', 'entry.processingExpiresAt': { $lte: now } }] }
-  );
-  if (result.modifiedCount) Sentry.logger.info('WhatsApp text batch recovered expired claims', { count: result.modifiedCount });
+      { arrayFilters: [{ 'entry.status': 'processing', 'entry.processingExpiresAt': { $lte: now } }] }
+    ),
+    WhatsAppMessage.updateMany(
+      { 'routing.status': 'routing', 'routing.claimExpiresAt': { $lte: now } },
+      { $set: { 'routing.status': 'pending', 'routing.claimId': null, 'routing.claimExpiresAt': null, 'routing.nextAttemptAt': now } }
+    ),
+  ]);
+  if (batches.modifiedCount || routing.modifiedCount) {
+    Sentry.logger.info('WhatsApp worker recovered expired claims', { ingestion: batches.modifiedCount, routing: routing.modifiedCount });
+  }
+}
+
+/** Runs (or schedules) every group whose oldest waiting message has had its batch window. */
+async function runDueGroups(groups, run, schedule) {
+  for (const entry of groups) {
+    const group = entry._id;
+    const ageMs = Date.now() - new Date(entry.oldestCreatedAt).getTime();
+    if (entry.count >= env.whatsappIngestionBatchMaxMessages || ageMs >= env.whatsappIngestionBatchWindowMs) await run(group);
+    else schedule(group, env.whatsappIngestionBatchWindowMs - ageMs);
+  }
 }
 
 async function processDueTextBatches() {
   if (batchWorkerRunning) return;
   batchWorkerRunning = true;
   try {
-    await recoverExpiredBatchClaims();
+    await recoverExpiredClaims();
     if (isAiPaused()) return;
     await processDueAttachmentEntries();
     const now = new Date();
-    const groups = await WhatsAppMessage.aggregate([
-      { $match: { content: { $type: 'string', $ne: '' }, projectIngestions: { $elemMatch: { status: 'pending' } } } },
-      { $unwind: '$projectIngestions' },
-      { $match: { 'projectIngestions.status': 'pending', 'projectIngestions.batchEligible': true, $or: [{ 'projectIngestions.nextAttemptAt': null }, { 'projectIngestions.nextAttemptAt': { $lte: now } }] } },
-      {
-        $group: {
-          _id: {
-            integrationId: '$integrationId',
-            chatJid: '$chatJid',
-            projectId: '$projectIngestions.projectId',
-            sourceId: '$projectIngestions.sourceId',
-          },
-          oldestCreatedAt: { $min: '$createdAt' },
-          count: { $sum: 1 },
-        },
-      },
+    const routingGroups = await WhatsAppMessage.aggregate([
+      { $match: dueRouting(now) },
+      { $group: { _id: { integrationId: '$integrationId', chatJid: '$chatJid' }, oldestCreatedAt: { $min: '$createdAt' }, count: { $sum: 1 } } },
       { $sort: { oldestCreatedAt: 1 } },
       { $limit: 100 },
     ]);
-    for (const entry of groups) {
-      const group = entry._id;
-      const ageMs = Date.now() - new Date(entry.oldestCreatedAt).getTime();
-      if (entry.count >= env.whatsappIngestionBatchMaxMessages || ageMs >= env.whatsappIngestionBatchWindowMs) {
-        await processTextBatchGroup(group);
-      } else {
-        scheduleTextBatch(group, env.whatsappIngestionBatchWindowMs - ageMs);
-      }
-    }
+    await runDueGroups(routingGroups, (group) => processRoutingGroup(group), scheduleRouting);
+    const ingestionGroups = await WhatsAppMessage.aggregate([
+      { $match: { content: { $type: 'string', $ne: '' }, projectIngestions: { $elemMatch: { status: 'pending' } } } },
+      { $unwind: '$projectIngestions' },
+      { $match: { 'projectIngestions.status': 'pending', 'projectIngestions.batchEligible': true, $or: [{ 'projectIngestions.nextAttemptAt': null }, { 'projectIngestions.nextAttemptAt': { $lte: now } }] } },
+      { $group: { _id: { integrationId: '$integrationId', chatJid: '$chatJid', projectId: '$projectIngestions.projectId' }, oldestCreatedAt: { $min: '$createdAt' }, count: { $sum: 1 } } },
+      { $sort: { oldestCreatedAt: 1 } },
+      { $limit: 100 },
+    ]);
+    await runDueGroups(ingestionGroups, (group) => processTextBatchGroup(group), scheduleTextBatch);
   } finally {
     batchWorkerRunning = false;
-  }
-}
-
-function queueTextBatchForSources(messageRecord, sources) {
-  for (const source of sources) {
-    const group = {
-      integrationId: messageRecord.integrationId,
-      chatJid: messageRecord.chatJid,
-      projectId: source.projectId,
-      sourceId: source._id,
-    };
-    scheduleTextBatch(group);
-    // This is cheap MongoDB bookkeeping only. It lets the tenth message flush
-    // immediately instead of waiting for the next worker poll or timer.
-    processTextBatchGroup(group).catch((err) => {
-      Sentry.captureException(err, { tags: { pipeline: 'whatsapp_text_batch_enqueue' }, extra: { group } });
-    });
   }
 }
 
@@ -641,7 +772,13 @@ async function updateChatMemorySummary({ integrationId, chatJid, projectIds, mes
   );
 }
 
-/** Persists every live message, then evaluates text and supported media per selected project. */
+// ── Live events ────────────────────────────────────────────────────────────
+
+/**
+ * Persists every live message. In a chat the account owner lets Quark AI
+ * read, a message with text or a supported attachment then waits for routing
+ * (attachments are uploaded right away: WhatsApp media can't be fetched later).
+ */
 async function handleIncomingMessage(integrationId, message, { downloadMedia } = {}) {
   const traceId = randomUUID();
   const eventChatJid = message.key?.remoteJid;
@@ -651,10 +788,12 @@ async function handleIncomingMessage(integrationId, message, { downloadMedia } =
   Sentry.logger.info('WhatsApp ingestion received message event', { traceId, integrationId: String(integrationId), message });
 
   const jidCandidates = chatJidCandidates(message);
-  const sources = await ProjectSource.find({ integrationId, chatJid: { $in: jidCandidates }, sourceType: 'whatsapp' });
   const preferredJid = preferredChatJid(jidCandidates);
-  const existingChat = preferredJid ? await WhatsAppChat.findOne({ integrationId, jid: preferredJid }) : null;
-  const chatJid = sources[0]?.chatJid || existingChat?.jid || preferredJid;
+  // Baileys may deliver a LID as the event JID with the phone JID as its
+  // alternate; prefer whichever of them is the readable chat already known.
+  const knownChats = jidCandidates.length ? await WhatsAppChat.find({ integrationId, jid: { $in: jidCandidates } }) : [];
+  const existingChat = knownChats.find((chat) => chat.readEnabled) || knownChats.find((chat) => chat.jid === preferredJid) || knownChats[0] || null;
+  const chatJid = existingChat?.jid || preferredJid;
   if (!chatJid) {
     Sentry.logger.info('WhatsApp ingestion stopped without a canonical chat', { traceId, integrationId: String(integrationId), messageId, jidCandidates });
     return;
@@ -674,7 +813,7 @@ async function handleIncomingMessage(integrationId, message, { downloadMedia } =
     : message.key?.participant || chatJid;
   const senderChat = rawSenderJid ? await WhatsAppChat.findOne({ integrationId, jid: rawSenderJid }).lean() : null;
   const sender = resolveSender({ message, integration, chatJid, isGroup, existingChat, senderChat });
-  Sentry.logger.info('WhatsApp ingestion resolved message metadata', { traceId, messageId, chatJid, jidCandidates, sourceCount: sources.length, text, messageType, attachment, isGroup, sentAt, sender });
+  Sentry.logger.info('WhatsApp ingestion resolved message metadata', { traceId, messageId, chatJid, jidCandidates, readEnabled: Boolean(existingChat?.readEnabled), text, messageType, attachment, isGroup, sentAt, sender });
   const chat = await WhatsAppChat.findOneAndUpdate(
     { integrationId, jid: chatJid },
     {
@@ -714,85 +853,54 @@ async function handleIncomingMessage(integrationId, message, { downloadMedia } =
   }
   Sentry.logger.info('WhatsApp ingestion persisted message', { traceId, messageRecord });
 
-  if (sources.length === 0) {
+  if (!chat.readEnabled) {
     messageRecord.ingestionStatus = 'not_subscribed';
-    // Messages from chats no project uses are only kept for a while, as
-    // context in case the chat is linked later (linking clears this).
+    // Messages from chats Quark AI may not read are only kept for a while, as
+    // context in case reading is turned on later (which clears this).
     messageRecord.expiresAt = new Date(Date.now() + env.whatsappUnlinkedMessageRetentionDays * DAY_MS);
     await messageRecord.save();
-    Sentry.logger.info('WhatsApp ingestion stopped because no project source matches', { traceId, messageId, chatJid });
     return;
   }
 
-  const supportedAttachment = isSupportedAttachment(attachment);
-  messageRecord.projectIngestions = sources.map((source) => ({
-    projectId: source.projectId,
-    sourceId: source._id,
-    status: 'pending',
-    batchEligible: Boolean(text && !supportedAttachment),
-  }));
-  if (!text && !supportedAttachment) {
-    const reason = attachment ? 'Attachment type or size is not supported.' : 'Message has no searchable text or supported attachment.';
-    for (const ingestion of messageRecord.projectIngestions) {
-      ingestion.status = 'skipped';
-      ingestion.reason = reason;
-      ingestion.processedAt = new Date();
+  let attachmentError = null;
+  if (isSupportedAttachment(attachment)) {
+    try {
+      if (!downloadMedia) throw new Error('WhatsApp media downloader is unavailable.');
+      const buffer = await downloadMedia();
+      if (!Buffer.isBuffer(buffer) || buffer.length === 0) throw new Error('WhatsApp attachment download returned no data.');
+      if (buffer.length > MAX_ATTACHMENT_BYTES) throw new Error('WhatsApp attachment exceeds the 25 MB limit.');
+      messageRecord.attachment = await uploadAttachment({ buffer, attachment, integrationId, sentAt });
+      Sentry.logger.info('WhatsApp attachment uploaded', { traceId, messageId, chatJid, attachment: messageRecord.attachment });
+    } catch (err) {
+      attachmentError = err;
+      Sentry.logger.info('WhatsApp attachment download failed', { traceId, messageId, chatJid, attachment, error: err.message });
     }
-    messageRecord.ingestionStatus = 'processed';
+  }
+
+  if (!text && !messageRecord.attachment) {
+    const reason = attachmentError
+      ? `Attachment could not be downloaded: ${attachmentError.message}`.slice(0, 500)
+      : attachment ? 'Attachment type or size is not supported.' : 'Message has no searchable text or supported attachment.';
+    messageRecord.ingestionStatus = attachmentError ? 'failed' : 'processed';
+    messageRecord.routing = { status: attachmentError ? 'failed' : null, reason };
     await messageRecord.save();
-    Sentry.logger.info('WhatsApp ingestion skipped unsupported or empty message', { traceId, messageId, chatJid, text, attachment, reason });
     return;
   }
 
-  // Text-only messages are durable at this point and can wait briefly for
-  // neighbouring messages from the same chat and project. Attachments retain
-  // their immediate, per-file extraction path below.
-  if (text && !supportedAttachment) {
-    await messageRecord.save();
-    queueTextBatchForSources(messageRecord, sources);
-    Sentry.logger.info('WhatsApp text message queued for batch ingestion', {
-      traceId,
-      messageId,
-      chatJid,
-      projectIds: sources.map((source) => String(source.projectId)),
-      windowMs: env.whatsappIngestionBatchWindowMs,
-    });
-    return;
-  }
-
-  // Claimed up front so the retry worker leaves these entries alone while
-  // this live event processes them; an interrupted claim is recovered later.
-  const claimedAt = new Date();
-  for (const ingestion of messageRecord.projectIngestions) {
-    ingestion.status = 'processing';
-    ingestion.processingStartedAt = claimedAt;
-    ingestion.processingExpiresAt = new Date(claimedAt.getTime() + ATTACHMENT_CLAIM_MS);
-    ingestion.attempts = 1;
-  }
+  messageRecord.routing = { status: 'pending' };
   await messageRecord.save();
-
-  let buffer = null;
-  let downloadError = null;
-  try {
-    if (!downloadMedia) throw new Error('WhatsApp media downloader is unavailable.');
-    Sentry.logger.info('WhatsApp attachment download started', { traceId, messageId, chatJid, attachment });
-    buffer = await downloadMedia();
-    if (!Buffer.isBuffer(buffer) || buffer.length === 0) throw new Error('WhatsApp attachment download returned no data.');
-    if (buffer.length > MAX_ATTACHMENT_BYTES) throw new Error('WhatsApp attachment exceeds the 25 MB limit.');
-    Sentry.logger.info('WhatsApp attachment download completed', { traceId, messageId, chatJid, attachment, bytes: buffer.length });
-  } catch (err) {
-    buffer = null;
-    downloadError = err;
-  }
-
-  for (const source of sources) {
-    await runAttachmentEntry({ messageId: messageRecord._id, projectId: source.projectId, sourceId: source._id, attachment, buffer, downloadError, traceId });
-  }
+  const group = { integrationId: messageRecord.integrationId, chatJid };
+  scheduleRouting(group);
+  // Cheap bookkeeping: lets a full batch route right away instead of waiting
+  // for the next worker poll or timer.
+  processRoutingGroup(group).catch((err) => Sentry.captureException(err, { tags: { pipeline: 'whatsapp_routing_enqueue' }, extra: { group } }));
 }
 
-async function finishAttachmentEntry(messageId, { projectId, sourceId }, fields, inc = null) {
+// ── Attachments ────────────────────────────────────────────────────────────
+
+async function finishAttachmentEntry(messageId, projectId, fields, inc = null) {
   const result = await WhatsAppMessage.updateOne(
-    { _id: messageId, projectIngestions: { $elemMatch: { projectId, sourceId, status: 'processing' } } },
+    { _id: messageId, projectIngestions: { $elemMatch: { projectId, status: 'processing' } } },
     {
       $set: Object.fromEntries(
         Object.entries({ nextAttemptAt: null, ...fields, processingStartedAt: null, processingExpiresAt: null }).map(([key, value]) => [`projectIngestions.$.${key}`, value])
@@ -805,68 +913,41 @@ async function finishAttachmentEntry(messageId, { projectId, sourceId }, fields,
 
 /**
  * Evaluates one claimed (attachment message, project) entry: the caption as
- * text and the attachment as a File. Live events pass the downloaded media;
- * retries reuse the File stored on the first attempt. A temporary AI failure
- * puts the entry back to pending for the retry worker.
+ * text and the uploaded attachment as a File in that project. A temporary AI
+ * failure puts the entry back to pending for the retry worker.
  */
-async function runAttachmentEntry({ messageId, projectId, sourceId, attachment = null, buffer = null, downloadError = null, traceId = randomUUID() }) {
+async function runAttachmentEntry({ messageId, projectId, traceId = randomUUID() }) {
   const messageRecord = await WhatsAppMessage.findById(messageId).lean();
-  const entry = messageRecord && projectIngestionFor(messageRecord, { projectId, sourceId });
+  const entry = messageRecord && projectIngestionFor(messageRecord, projectId);
   if (!entry || entry.status !== 'processing') return;
 
-  const group = { projectId, sourceId };
   const chunkIds = [...(entry.memoryChunkIds || []).map(String)];
   let fileId = entry.fileIds?.[0] || null;
   let skippedCount = 0;
   try {
-    const [source, integration, project] = await Promise.all([
-      ProjectSource.findOne({ _id: sourceId, projectId, sourceType: 'whatsapp' }).lean(),
+    const [integration, project] = await Promise.all([
       Integration.findById(messageRecord.integrationId).lean(),
-      Project.findById(projectId).select('name description websiteUrl').lean(),
+      Project.findById(projectId).select('name description websiteUrl orgId').lean(),
     ]);
-    if (!source || !integration || !project) {
-      const reason = !source ? 'WhatsApp source is no longer active.' : !integration ? 'WhatsApp integration is no longer available.' : 'Project is no longer available.';
-      await finishAttachmentEntry(messageId, group, { status: 'skipped', reason, processedAt: new Date() });
+    const stillMember = integration && project ? await canFeedProject(integration.userId, project._id) : false;
+    if (!integration || !project || !stillMember || !messageRecord.attachment?.s3Key) {
+      const reason = !integration ? 'WhatsApp integration is no longer available.' : !project ? 'Project is no longer available.' : !stillMember ? 'The account owner is no longer a member of this project.' : 'The attachment was not stored.';
+      await finishAttachmentEntry(messageId, projectId, { status: 'skipped', reason, processedAt: new Date() });
       return;
     }
     Sentry.logger.info('WhatsApp project ingestion started', { traceId, messageId: messageRecord.messageId, projectId: String(projectId), attempt: entry.attempts, fileId });
 
-    const ownerName = await accountOwnerName(integration.userId);
-    const projectContext = await buildProjectContext(project, { integrationId: integration._id, chatJid: source.chatJid });
-    if (projectContext.sharedWith.length) {
-      const routes = await routeSharedChatMessages({ messages: [messageRecord], linkedProjects: projectContext.linkedProjects, ownerName, traceId });
-      const routedTo = routes.get(String(messageRecord._id));
-      if (routedTo !== String(project._id)) {
-        await finishAttachmentEntry(messageId, group, {
-          status: 'skipped',
-          reason: routedTo ? 'About another project that shares this chat.' : 'Not about any project that shares this chat.',
-          processedAt: new Date(),
-        });
-        return;
-      }
-    }
-
+    const projectContext = buildProjectContext(project, { routed: true });
     if (!fileId) {
-      if (!buffer) throw downloadError || new Error('The attachment was never stored, and WhatsApp media can only be downloaded when the message arrives.');
-      fileId = await storeAttachmentFile({ buffer, attachment, messageRecord, source, integration, traceId });
+      fileId = await createAttachmentFile({ messageRecord, project, integration, traceId });
       await WhatsAppMessage.updateOne(
-        { _id: messageId, projectIngestions: { $elemMatch: { projectId, sourceId, status: 'processing' } } },
+        { _id: messageId, projectIngestions: { $elemMatch: { projectId, status: 'processing' } } },
         { $set: { 'projectIngestions.$.fileIds': [fileId] } }
       );
     }
 
-    if (messageRecord.content) {
-      const textResult = await ingestTextForProject({
-        messageRecord,
-        source,
-        integration,
-        text: messageRecord.content,
-        senderJid: messageRecord.senderJid,
-        senderName: messageRecord.senderName,
-        senderPhoneNumber: messageRecord.senderPhoneNumber,
-        projectContext,
-        traceId,
-      });
+    if (messageRecord.content && !entry.memoryChunkIds?.length) {
+      const textResult = await ingestTextForProject({ messageRecord, project, integration, text: messageRecord.content, projectContext, traceId });
       chunkIds.push(...textResult.chunkIds.map(String));
       skippedCount += textResult.skippedCount;
     }
@@ -876,7 +957,7 @@ async function runAttachmentEntry({ messageId, projectId, sourceId, attachment =
     if (!fileResult.chunkIds?.length) skippedCount++;
 
     const memoryChunkIds = [...new Set(chunkIds)];
-    await finishAttachmentEntry(messageId, group, {
+    await finishAttachmentEntry(messageId, projectId, {
       status: memoryChunkIds.length ? (skippedCount ? 'partial' : 'ingested') : 'skipped',
       reason: memoryChunkIds.length ? null : 'No lasting information found.',
       memoryChunkIds,
@@ -888,19 +969,18 @@ async function runAttachmentEntry({ messageId, projectId, sourceId, attachment =
     }
     Sentry.logger.info('WhatsApp project ingestion completed', { traceId, messageId: messageRecord.messageId, projectId: String(projectId), memoryChunkIds, fileId });
   } catch (err) {
-    // Without a stored File there's nothing to retry: the media is gone.
-    const retry = fileId ? nextRetry(err, entry.attempts) : null;
+    const retry = nextRetry(err, entry.attempts);
     const memoryChunkIds = [...new Set(chunkIds)];
     const reason = err.message?.slice(0, 500) || 'Ingestion failed.';
     if (retry) {
       await finishAttachmentEntry(
         messageId,
-        group,
-        { status: 'pending', reason, memoryChunkIds, fileIds: [fileId], nextAttemptAt: retry.at },
+        projectId,
+        { status: 'pending', reason, memoryChunkIds, fileIds: fileId ? [fileId] : [], nextAttemptAt: retry.at },
         retry.countsAsAttempt ? null : { attempts: -1 }
       );
     } else {
-      await finishAttachmentEntry(messageId, group, {
+      await finishAttachmentEntry(messageId, projectId, {
         status: memoryChunkIds.length ? 'partial' : 'failed',
         reason,
         memoryChunkIds,
@@ -930,7 +1010,7 @@ async function processDueAttachmentEntries() {
       if (entry.status !== 'pending' || entry.batchEligible || !entry.nextAttemptAt || entry.nextAttemptAt > now) continue;
       const claimedAt = new Date();
       const claimed = await WhatsAppMessage.updateOne(
-        { _id: message._id, projectIngestions: { $elemMatch: { ...dueEntry, projectId: entry.projectId, sourceId: entry.sourceId } } },
+        { _id: message._id, projectIngestions: { $elemMatch: { ...dueEntry, projectId: entry.projectId } } },
         {
           $set: {
             'projectIngestions.$.status': 'processing',
@@ -941,7 +1021,7 @@ async function processDueAttachmentEntries() {
           $inc: { 'projectIngestions.$.attempts': 1 },
         }
       );
-      if (claimed.modifiedCount) await runAttachmentEntry({ messageId: message._id, projectId: entry.projectId, sourceId: entry.sourceId });
+      if (claimed.modifiedCount) await runAttachmentEntry({ messageId: message._id, projectId: entry.projectId });
     }
   }
 }

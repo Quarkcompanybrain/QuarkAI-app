@@ -1,6 +1,6 @@
 const Sentry = require('@sentry/node');
 const Integration = require('../models/Integration');
-const ProjectSource = require('../models/ProjectSource');
+const { candidateProjects } = require('../services/memory/routing');
 const CheerioEvent = require('../models/CheerioEvent');
 const { normalizeCheerioPayload } = require('../services/cheerio/payload');
 const { triggerCheerioIngestion } = require('../services/cheerio/ingest.service');
@@ -22,18 +22,17 @@ const checkCheerioWebhook = asyncHandler(async (req, res) => {
 
 /**
  * Receives one call from a Cheerio "send webhook" workflow step. The secret
- * in the URL is the only credential. The event is stored with a pending
- * entry per linked project and ingested by the Cheerio worker; a connection
- * that feeds no project is acknowledged without storing anything.
+ * in the URL is the only credential. The event is stored, routed to one of
+ * the connection owner's projects and ingested by the Cheerio worker; when
+ * the owner belongs to no project it is acknowledged without storing anything.
  */
 const receiveCheerioWebhook = asyncHandler(async (req, res) => {
   const integration = await findCheerioIntegration(req.params.token);
   if (!integration) throw new ApiError(404, 'This webhook URL is not active.');
 
   await Integration.updateOne({ _id: integration._id }, { $set: { 'cheerio.lastEventAt': new Date(), lastError: null } });
-  const sources = await ProjectSource.find({ integrationId: integration._id, sourceType: 'cheerio' }).select('_id projectId').lean();
-  if (!sources.length) {
-    return res.status(202).json({ received: true, stored: false, reason: 'Link this Cheerio connection to a project in Quark AI to start learning from it.' });
+  if (!(await candidateProjects(integration.userId)).length) {
+    return res.status(202).json({ received: true, stored: false, reason: 'The person who connected Cheerio in Quark AI is not a member of any project yet.' });
   }
 
   const event = normalizeCheerioPayload(req.body);
@@ -43,9 +42,9 @@ const receiveCheerioWebhook = asyncHandler(async (req, res) => {
     const record = await CheerioEvent.create({
       ...event,
       integrationId: integration._id,
-      projectIngestions: sources.map((source) => ({ projectId: source.projectId, sourceId: source._id, status: 'pending' })),
+      routing: { status: 'pending' },
     });
-    Sentry.logger.info('Cheerio webhook event stored', { integrationId: String(integration._id), eventId: String(record._id), channel: event.channel, direction: event.direction, projectCount: sources.length });
+    Sentry.logger.info('Cheerio webhook event stored', { integrationId: String(integration._id), eventId: String(record._id), channel: event.channel, direction: event.direction });
   } catch (err) {
     if (err?.code === 11000) return res.json({ received: true, stored: false, duplicate: true });
     throw err;

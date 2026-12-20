@@ -81,6 +81,7 @@ export interface WhatsAppChat {
   jid: string;
   name: string;
   isGroup: boolean;
+  readEnabled?: boolean;
   lastMessageAt: string | null;
   lastMessageId?: string | null;
   lastMessageText?: string | null;
@@ -88,17 +89,8 @@ export interface WhatsAppChat {
   lastMessageFromMe?: boolean;
   hasIngestedMessages?: boolean;
   ingestedMessageCount?: number;
-  linkedProjectIds?: string[];
+  memoryProjectIds?: string[];
   lastIngestedAt?: string | null;
   lastMemoryChunkIds?: string[];
 }
 
-export interface ProjectSource {
-  id: string;
-  sourceType: 'whatsapp' | 'email' | 'cheerio';
-  integrationId: string;
-  chatJid: string | null;
-  chatName: string;
-  isGroup: boolean;
-  addedBy: string;
-}

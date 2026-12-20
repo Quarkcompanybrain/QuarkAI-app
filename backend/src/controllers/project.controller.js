@@ -2,7 +2,6 @@ const Sentry = require('@sentry/node');
 const Project = require('../models/Project');
 const ProjectMembership = require('../models/ProjectMembership');
 const OrgMembership = require('../models/OrgMembership');
-const ProjectSource = require('../models/ProjectSource');
 const File = require('../models/File');
 const Chunk = require('../models/Chunk');
 const ChatSession = require('../models/ChatSession');
@@ -106,7 +105,6 @@ const deleteProject = asyncHandler(async (req, res) => {
   await project.softDelete(deletedBy);
   await Promise.all([
     ProjectMembership.updateMany({ projectId: project._id }, { $set: { deletedAt, deletedBy } }),
-    ProjectSource.updateMany({ projectId: project._id }, { $set: { deletedAt, deletedBy } }),
     File.updateMany({ projectId: project._id }, { $set: { deletedAt, deletedBy } }),
     Chunk.updateMany({ projectId: project._id }, { $set: { deletedAt, deletedBy } }),
     ChatSession.updateMany({ projectId: project._id }, { $set: { deletedAt, deletedBy } }),

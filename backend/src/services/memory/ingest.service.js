@@ -36,10 +36,7 @@ function projectContextPrompt(projectContext) {
   if (!projectContext?.name) return '';
   const description = projectContext.description?.trim();
   const websiteUrl = projectContext.websiteUrl?.trim();
-  const shared = (projectContext.sharedWith || []).filter(Boolean);
-  const base = `\n\nThis candidate is for the project "${projectContext.name}".${description ? ` Its purpose is: ${description}` : ''}${websiteUrl ? ` Its website is: ${websiteUrl}` : ''} Only save information that is genuinely relevant to this project's purpose, work, people, product, customers, decisions, or website. Skip unrelated chat, personal discussion, and generic information even when it has lasting value elsewhere.`;
-  if (!shared.length) return base;
-  return `${base}\n\nThis chat or mailbox is shared: the same messages are also processed separately for these other projects: ${shared.map((name) => `"${name}"`).join(', ')}. A message only belongs to "${projectContext.name}" when it is about "${projectContext.name}" — it names this client or its work, or replies to a discussion that clearly is about it. Skip messages about one of the other projects, about another client or brand that isn't "${projectContext.name}", and team-wide chatter that doesn't concern this client; each of those is handled under its own project or not at all. When a message covers several clients, save only the part about "${projectContext.name}". Never describe the chat or group as belonging to "${projectContext.name}".`;
+  return `\n\nThis candidate is for the project "${projectContext.name}".${description ? ` Its purpose is: ${description}` : ''}${websiteUrl ? ` Its website is: ${websiteUrl}` : ''} Only save information that is genuinely relevant to this project's purpose, work, people, product, customers, decisions, or website. Skip unrelated chat, personal discussion, and generic information even when it has lasting value elsewhere.${projectContext.routed ? ` This content comes from a chat, mailbox or connection that feeds several of one person's projects; an earlier step judged it to be about "${projectContext.name}". If part of it concerns another client or brand, save only what concerns "${projectContext.name}", and never describe the chat or group as belonging to it.` : ''}`;
 }
 
 function currentDateTimePrompt() {

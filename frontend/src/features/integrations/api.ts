@@ -16,6 +16,9 @@ export const integrationsApi = {
   getGoogleWorkspace: () => api.get<{ configured: boolean; serviceAccountEmail: string | null }>('/integrations/google'),
 
   listChats: (id: string) => api.get<{ chats: WhatsAppChat[] }>(`/integrations/${id}/chats`),
+
+  setChatReadable: (id: string, jid: string, readEnabled: boolean) =>
+    api.patch<{ jid: string; readEnabled: boolean }>(`/integrations/${id}/chats`, { jid, readEnabled }),
 };
 
 interface ConnectionStreamHandlers {

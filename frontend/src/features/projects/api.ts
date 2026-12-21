@@ -1,5 +1,5 @@
 import { api } from '../../lib/api';
-import type { Project, ProjectSource } from '../../types';
+import type { Project } from '../../types';
 import { listQuery } from '../../lib/listQuery';
 
 export interface ProjectMember {
@@ -43,18 +43,6 @@ export const projectsApi = {
   removeMember: (projectId: string, userId: string) =>
     api.delete<{ message: string }>(`/projects/${projectId}/members/${userId}`),
 
-  listSources: (projectId: string) => api.get<{ sources: ProjectSource[] }>(`/projects/${projectId}/sources`),
-
-  addSource: (projectId: string, integrationId: string, chatJid?: string) =>
-    api.post<{ source: { id: string; chatName: string } }>(`/projects/${projectId}/sources`, {
-      integrationId,
-      chatJid,
-    }),
-
-  removeSource: (projectId: string, sourceId: string) =>
-    api.delete<{ message: string }>(`/projects/${projectId}/sources/${sourceId}`),
-
-  /** One page of knowledge, newest first. `counts` comes back on the first page only. */
   listWhatsAppMemory: (projectId: string, params: { source?: MemorySource | null; q?: string; before?: string | null; limit?: number } = {}) =>
     api.get<{ chunks: WhatsAppMemoryChunk[]; hasMore: boolean; counts?: MemoryCounts }>(
       `/projects/${projectId}/whatsapp-memory${listQuery({ ...params })}`

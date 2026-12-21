@@ -15,6 +15,7 @@ router.post('/email/connect', ctrl.connectEmail);
 router.post('/cheerio/connect', ctrl.connectCheerio);
 router.get('/:id/stream', ctrl.streamStatus);
 router.get('/:id/chats', ctrl.listChats);
+router.patch('/:id/chats', ctrl.setChatReadable);
 router.delete('/:id', ctrl.disconnectIntegration);
 
 module.exports = router;

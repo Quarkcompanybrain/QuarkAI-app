@@ -8,6 +8,7 @@ import { ErrorBanner } from '../components/ErrorBanner';
 import { ApiRequestError } from '../lib/api';
 import { PulseNode } from '../components/PulseNode';
 import { useClickOutside } from '../hooks/useClickOutside';
+import { WhatsAppChatsCard } from '../components/WhatsAppChatsCard';
 import { CheckIcon, CopyIcon, InfoIcon, MailIcon, PlugIcon, WebhookIcon } from '../components/icons';
 import { FaWhatsapp } from 'react-icons/fa';
 import { SiGooglesheets } from 'react-icons/si';
@@ -154,7 +155,9 @@ export function Integrations() {
             </div>
           </div>
 
-          <p className="mt-3 text-sm text-neutral-500">Learn from your groups and chats in real time.</p>
+          <p className="mt-3 text-sm text-neutral-500">
+            Learn from the groups and chats you choose, in real time. Each message is filed under the project it's about.
+          </p>
 
           {whatsappIntegrations.length === 0 && (
             <Button onClick={handleConnect} loading={connecting} className="mt-4 w-full gap-1.5">
@@ -212,6 +215,11 @@ export function Integrations() {
         </Card>
 
         <EmailCard mailboxes={emailIntegrations} onChanged={refresh} onDisconnect={handleDisconnect} />
+        {whatsappIntegrations
+          .filter((i) => i.status === 'connected')
+          .map((i) => (
+            <WhatsAppChatsCard key={`chats-${i.id}`} integration={i} />
+          ))}
         <CheerioCard connections={cheerioIntegrations} onChanged={refresh} onDisconnect={handleDisconnect} />
         <GoogleWorkspaceCard />
       </div>
@@ -287,8 +295,8 @@ function EmailCard({
       </div>
 
       <p className="mt-3 text-sm text-neutral-500">
-        Learn from new mail in your inbox and sent folder. Connect up to {MAX_MAILBOXES} mailboxes, then choose which
-        projects each one feeds in project settings.
+        Learn from new mail in your inbox and sent folder. Each email is filed under the project it's about, among the
+        projects you're a member of. Connect up to {MAX_MAILBOXES} mailboxes.
       </p>
 
       {mailboxes.length > 0 && (
@@ -501,7 +509,8 @@ function CheerioCard({
       </div>
 
       <p className="mt-3 text-sm text-neutral-500">
-        Learn from your customer conversations in Cheerio. Click the ? icon for setup steps.
+        Learn from your customer conversations in Cheerio. Each event is filed under the project it's about, among the
+        projects you're a member of. Click the ? icon for setup steps.
       </p>
 
       {connections.length > 0 && (

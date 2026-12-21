@@ -1,8 +1,8 @@
 const Sentry = require('@sentry/node');
 const crypto = require('crypto');
 const Integration = require('../models/Integration');
-const ProjectSource = require('../models/ProjectSource');
 const WhatsAppChat = require('../models/WhatsAppChat');
+const WhatsAppMessage = require('../models/WhatsAppMessage');
 const { connectIntegration, disconnectIntegration, subscribe } = require('../services/whatsapp/connectionManager');
 const { resolveImapServer, inspectMailbox } = require('../services/emailIngest/imap');
 const { encryptJson, decryptJson, hashToken } = require('../utils/crypto');
@@ -177,20 +177,9 @@ const disconnectIntegrationHandler = asyncHandler(async (req, res) => {
     // Stops the webhook URL from accepting events immediately.
     if (integration.type === 'cheerio') integration.cheerio.webhookTokenHash = null;
   }
-  const disconnectedAt = new Date();
-  const [sourceCleanup] = await Promise.all([
-    ProjectSource.updateMany(
-      { integrationId: integration._id, deletedAt: null },
-      { $set: { deletedAt: disconnectedAt, deletedBy: req.user.id } }
-    ),
-    integration.softDelete(req.user.id),
-  ]);
+  await integration.softDelete(req.user.id);
 
-  Sentry.logger.info('Integration disconnected', {
-    integrationId: String(integration._id),
-    type: integration.type,
-    removedProjectSourceCount: sourceCleanup.modifiedCount,
-  });
+  Sentry.logger.info('Integration disconnected', { integrationId: String(integration._id), type: integration.type });
   res.json({ message: 'Disconnected.' });
 });
 
@@ -206,6 +195,7 @@ const listChats = asyncHandler(async (req, res) => {
       jid: c.jid,
       name: c.name,
       isGroup: c.isGroup,
+      readEnabled: c.readEnabled || false,
       lastMessageAt: c.lastMessageAt,
       lastMessageId: c.lastMessageId || null,
       lastMessageText: c.lastMessageText || null,
@@ -213,11 +203,38 @@ const listChats = asyncHandler(async (req, res) => {
       lastMessageFromMe: c.lastMessageFromMe || false,
       hasIngestedMessages: c.memory?.hasIngestedMessages || false,
       ingestedMessageCount: c.memory?.ingestedMessageCount || 0,
-      linkedProjectIds: c.memory?.projectIds || [],
+      memoryProjectIds: c.memory?.projectIds || [],
       lastIngestedAt: c.memory?.lastIngestedAt || null,
       lastMemoryChunkIds: c.memory?.lastMemoryChunkIds || [],
     })),
   });
 });
 
-module.exports = { getGoogleWorkspace, listIntegrations, connectWhatsapp, connectEmail, connectCheerio, streamStatus, disconnectIntegration: disconnectIntegrationHandler, listChats };
+const MAX_READABLE_CHATS = 100;
+
+/**
+ * Lets Quark AI read (or stop reading) one chat on the caller's own WhatsApp.
+ * Only messages arriving after reading is turned on are routed to projects;
+ * earlier messages stay as lookup context for replies.
+ */
+const setChatReadable = asyncHandler(async (req, res) => {
+  const { jid, readEnabled } = req.body || {};
+  if (typeof jid !== 'string' || !jid || typeof readEnabled !== 'boolean') throw new ApiError(400, 'jid and readEnabled are required.');
+  const integration = await Integration.findOne({ _id: req.params.id, userId: req.user.id, type: 'whatsapp' });
+  if (!integration) throw new ApiError(404, 'Integration not found.');
+  const chat = await WhatsAppChat.findOne({ integrationId: integration._id, jid });
+  if (!chat) throw new ApiError(404, 'That chat was not found on this account.');
+  if (readEnabled && !chat.readEnabled) {
+    const count = await WhatsAppChat.countDocuments({ integrationId: integration._id, readEnabled: true });
+    if (count >= MAX_READABLE_CHATS) throw new ApiError(409, `Quark AI can read up to ${MAX_READABLE_CHATS} chats per WhatsApp account.`);
+  }
+  chat.readEnabled = readEnabled;
+  chat.readEnabledAt = readEnabled ? new Date() : null;
+  await chat.save();
+  // A readable chat's earlier messages are kept as lasting context.
+  if (readEnabled) await WhatsAppMessage.updateMany({ integrationId: integration._id, chatJid: jid, expiresAt: { $ne: null } }, { $set: { expiresAt: null } });
+  Sentry.logger.info('WhatsApp chat read permission changed', { integrationId: String(integration._id), jid, readEnabled });
+  res.json({ jid, readEnabled });
+});
+
+module.exports = { setChatReadable, getGoogleWorkspace, listIntegrations, connectWhatsapp, connectEmail, connectCheerio, streamStatus, disconnectIntegration: disconnectIntegrationHandler, listChats };

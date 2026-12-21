@@ -70,11 +70,8 @@ async function processFile(fileId, { traceId = randomUUID() } = {}) {
     let editedCount = 0;
     const chunkIds = [];
     const project = file.projectId ? await Project.findById(file.projectId).select('name description websiteUrl').lean() : null;
-    // Attachments from a WhatsApp chat or mailbox shared by several projects need to know who else reads it.
-    const projectContext = await buildProjectContext(project, {
-      integrationId: file.sourceType === 'whatsapp' ? file.whatsapp?.integrationId : file.sourceType === 'email' ? file.email?.integrationId : null,
-      chatJid: file.sourceType === 'whatsapp' ? file.whatsapp?.chatJid : null,
-    });
+    // WhatsApp and email attachments were routed here from a chat or mailbox that feeds several projects.
+    const projectContext = buildProjectContext(project, { routed: ['whatsapp', 'email'].includes(file.sourceType) });
 
     for (const [index, text] of candidateChunks.entries()) {
       const outcome = await decideAndStore({

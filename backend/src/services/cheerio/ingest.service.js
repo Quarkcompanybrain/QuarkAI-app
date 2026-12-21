@@ -1,10 +1,12 @@
 const Sentry = require('@sentry/node');
 const { randomUUID } = require('crypto');
 const CheerioEvent = require('../../models/CheerioEvent');
-const ProjectSource = require('../../models/ProjectSource');
 const Integration = require('../../models/Integration');
 const Project = require('../../models/Project');
 const { decideAndStore } = require('../memory/ingest.service');
+const { buildProjectContext } = require('../memory/projectContext');
+const { canFeedProject } = require('../memory/routing');
+const { routeDueItems } = require('../memory/routeDue');
 const { splitFileIntoChunks } = require('../memory/split.service');
 const { isAiPaused, nextRetry, shouldReport } = require('../../utils/aiErrors');
 const env = require('../../config/env');
@@ -50,7 +52,7 @@ New content of this event:
 ${body}`;
 }
 
-async function ingestEventForProject({ event, source, integration, project, traceId }) {
+async function ingestEventForProject({ event, integration, project, traceId }) {
   const earlier = event.conversationKey
     ? await CheerioEvent.find({
         integrationId: event.integrationId,
@@ -71,12 +73,12 @@ async function ingestEventForProject({ event, source, integration, project, trac
   const chunkIds = [];
   for (const [index, piece] of pieces.entries()) {
     const outcome = await decideAndStore({
-      orgId: source.orgId,
-      projectId: source.projectId,
+      orgId: project.orgId,
+      projectId: project._id,
       ownerId: integration.userId,
       sourceType: 'cheerio',
       text: eventCandidate(event, integration.cheerio?.name, piece, earlier, { index, total: pieces.length }),
-      projectContext: { name: project.name, description: project.description, websiteUrl: project.websiteUrl },
+      projectContext: buildProjectContext(project, { routed: true }),
       metadata: {
         integrationId: integration._id,
         cheerioEventId: event._id,
@@ -142,18 +144,18 @@ async function processEntry(eventId, projectId) {
 
   const traceId = randomUUID();
   try {
-    const [source, integration, project] = await Promise.all([
-      ProjectSource.findOne({ _id: entry.sourceId, sourceType: 'cheerio' }).lean(),
+    const [integration, project] = await Promise.all([
       Integration.findOne({ _id: claimed.integrationId, type: 'cheerio' }).select('userId cheerio.name').lean(),
-      Project.findById(entry.projectId).select('name description websiteUrl').lean(),
+      Project.findById(entry.projectId).select('name description websiteUrl orgId').lean(),
     ]);
-    if (!source || !integration || !project) {
-      const reason = !source ? 'Cheerio connection is no longer linked to this project.' : !integration ? 'Cheerio connection was removed.' : 'Project is no longer available.';
+    const stillMember = integration && project ? await canFeedProject(integration.userId, project._id) : false;
+    if (!integration || !project || !stillMember) {
+      const reason = !integration ? 'Cheerio connection was removed.' : !project ? 'Project is no longer available.' : 'The connection owner is no longer a member of this project.';
       await finishEntry(eventId, projectId, claimId, { status: 'skipped', reason, processedAt: new Date() });
       return;
     }
 
-    const chunkIds = await ingestEventForProject({ event: claimed, source, integration, project, traceId });
+    const chunkIds = await ingestEventForProject({ event: claimed, integration, project, traceId });
     await finishEntry(eventId, projectId, claimId, {
       status: chunkIds.length ? 'ingested' : 'skipped',
       reason: chunkIds.length ? null : 'No lasting information found.',
@@ -194,12 +196,34 @@ async function recoverExpiredClaims() {
   );
 }
 
-/** Evaluates every pending (event, project) pair, oldest first. Safe to call from several processes. */
+/** An event in a customer conversation that is already filed follows it. */
+async function conversationProject(event) {
+  if (!event.conversationKey) return null;
+  const earlier = await CheerioEvent.findOne({ integrationId: event.integrationId, conversationKey: event.conversationKey, _id: { $ne: event._id }, 'routing.status': 'routed' })
+    .sort({ occurredAt: -1 })
+    .select('routing.projectId')
+    .lean();
+  return earlier?.routing?.projectId || null;
+}
+
+function routeDueEvents() {
+  return routeDueItems({
+    Model: CheerioEvent,
+    sortField: 'occurredAt',
+    describe: (event, integration) => eventCandidate(event, integration.cheerio?.name, event.text.slice(0, 1500), [], { index: 0, total: 1 }),
+    inheritFrom: conversationProject,
+    sourceDescription: (integration) => `the Cheerio AI connection "${integration.cheerio?.name || 'Cheerio'}" (customer conversations and workflow events)`,
+    pipeline: 'cheerio',
+  });
+}
+
+/** Routes new events to a project, then evaluates every pending (event, project) pair, oldest first. Safe to call from several processes. */
 async function processDueCheerioEvents() {
   if (running) return;
   running = true;
   try {
     await recoverExpiredClaims();
+    await routeDueEvents();
     // Bounded so one call can't monopolise the worker; the next poll continues.
     for (let round = 0; round < 10; round++) {
       if (isAiPaused()) return;

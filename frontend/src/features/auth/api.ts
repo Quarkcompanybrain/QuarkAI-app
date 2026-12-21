@@ -15,7 +15,7 @@ export const authApi = {
 
   login: (data: { email: string; password: string }) => api.post<AuthResponse>('/auth/login', data),
 
-  me: () => api.get<{ user: User; orgs: OrgMembershipSummary[] }>('/auth/me'),
+  me: () => api.get<{ user: User; orgs: OrgMembershipSummary[]; activeOrgId: string | null }>('/auth/me'),
 
   switchOrg: (orgId: string) => api.post<AuthResponse>('/auth/switch-org', { orgId }),
 

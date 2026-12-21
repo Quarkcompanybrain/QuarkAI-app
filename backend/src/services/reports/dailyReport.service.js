@@ -105,7 +105,15 @@ async function collectOrgActivity(orgId, windowStart, windowEnd, onlyProjectIds 
       .select('projectId filename status sourceType failureReason')
       .lean(),
     WhatsAppMessage.aggregate([
-      { $match: { createdAt: inWindow, 'projectIngestions.projectId': { $in: projectIds } } },
+      // Only messages someone wrote or sent a file in: reactions, key exchanges
+      // and other system events have neither and aren't worth counting.
+      {
+        $match: {
+          createdAt: inWindow,
+          'projectIngestions.projectId': { $in: projectIds },
+          $or: [{ content: { $type: 'string', $ne: '' } }, { 'attachment.s3Key': { $type: 'string' } }],
+        },
+      },
       { $unwind: '$projectIngestions' },
       { $match: { 'projectIngestions.projectId': { $in: projectIds } } },
       { $group: { _id: '$projectIngestions.projectId', count: { $sum: 1 } } },
@@ -155,8 +163,11 @@ async function collectOrgActivity(orgId, windowStart, windowEnd, onlyProjectIds 
   return [...byProject.values()];
 }
 
+// A project is in the brief only when something was learned or added: a day
+// of chatter that produced no memory would otherwise yield a brief with
+// nothing in it (as on 14 Dec 2026).
 function hasActivity(entry) {
-  return entry.newMemories.length > 0 || entry.updatedMemories.length > 0 || entry.files.length > 0 || entry.whatsappMessageCount > 0 || entry.emailCount > 0;
+  return entry.newMemories.length > 0 || entry.updatedMemories.length > 0 || entry.files.length > 0;
 }
 
 // Conservative token estimate without an API round-trip: ~3 UTF-8 bytes per

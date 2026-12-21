@@ -4,7 +4,6 @@ const { randomUUID } = require('crypto');
 const { simpleParser } = require('mailparser');
 const { v4: uuidv4 } = require('uuid');
 const Integration = require('../../models/Integration');
-const ProjectSource = require('../../models/ProjectSource');
 const EmailMessage = require('../../models/EmailMessage');
 const { uploadBuffer } = require('../storage/s3.service');
 const { SUPPORTED_MIME_TYPES } = require('../file_handlers/registry');
@@ -12,6 +11,7 @@ const { decryptJson } = require('../../utils/crypto');
 const { GENERATED_HEADER } = require('../email/mailer');
 const { createClient, friendlyImapError } = require('./imap');
 const { processDueEmails } = require('./ingest.service');
+const { candidateProjects } = require('../memory/routing');
 const env = require('../../config/env');
 
 const SYNC_LEASE_MS = 10 * 60 * 1000;
@@ -146,7 +146,7 @@ async function storeAttachments(integrationId, parsed) {
   return stored;
 }
 
-async function storeEmail({ integration, folder, uid, parsed, gmailThreadId, oversized, sources }) {
+async function storeEmail({ integration, folder, uid, parsed, gmailThreadId, oversized }) {
   const messageId = normalizeMessageId(parsed.messageId) || `synthetic:${integration._id}:${folder.path}:${folder.uidValidity}:${uid}`;
   if (await EmailMessage.exists({ integrationId: integration._id, messageId })) return null;
 
@@ -179,13 +179,8 @@ async function storeEmail({ integration, folder, uid, parsed, gmailThreadId, ove
       attachments,
       isAutomated: automated,
       ingestionStatus: automated ? 'processed' : 'pending',
-      projectIngestions: sources.map((source) => ({
-        projectId: source.projectId,
-        sourceId: source._id,
-        status: automated ? 'skipped' : 'pending',
-        reason: skipReason,
-        processedAt: automated ? now : null,
-      })),
+      // Each email is routed to one of the mailbox owner's projects (or none) before ingestion.
+      routing: automated ? { status: 'none', decidedAt: now, reason: skipReason } : { status: 'pending' },
     });
   } catch (err) {
     if (err?.code === 11000) return null;
@@ -201,14 +196,14 @@ async function saveCursor(integrationId, folder) {
 }
 
 /** Fetches mail that arrived in one folder since its cursor, oldest first. */
-async function syncFolder({ client, integration, folder, sources, traceId }) {
+async function syncFolder({ client, integration, folder, readable, traceId }) {
   const status = await client.status(folder.path, { uidNext: true, uidValidity: true });
   const uidValidity = String(status.uidValidity);
   const end = Math.max(0, (status.uidNext || 1) - 1);
 
-  // A reset folder or a mailbox with no linked project only moves its cursor
-  // to "now", so linking a project later never backfills old mail.
-  if (folder.uidValidity !== uidValidity || sources.length === 0) {
+  // A reset folder, or a mailbox whose owner belongs to no project, only moves
+  // its cursor to "now", so joining a project later never backfills old mail.
+  if (folder.uidValidity !== uidValidity || !readable) {
     if (folder.uidValidity !== uidValidity || folder.lastUid !== end) {
       Object.assign(folder, { uidValidity, lastUid: end });
       await saveCursor(integration._id, folder);
@@ -232,7 +227,7 @@ async function syncFolder({ client, integration, folder, sources, traceId }) {
       const full = await client.fetchOne(String(envelope.uid), { source: oversized ? { maxLength: OVERSIZED_PREVIEW_BYTES } : true }, { uid: true });
       if (full?.source) {
         const parsed = await simpleParser(full.source);
-        const record = await storeEmail({ integration, folder, uid: envelope.uid, parsed, gmailThreadId: envelope.threadId, oversized, sources });
+        const record = await storeEmail({ integration, folder, uid: envelope.uid, parsed, gmailThreadId: envelope.threadId, oversized });
         if (record) stored++;
       }
       folder.lastUid = envelope.uid;
@@ -270,13 +265,13 @@ async function syncIntegration(integrationId) {
   const update = {};
   let stored = 0;
   try {
-    const sources = await ProjectSource.find({ integrationId, sourceType: 'email' }).select('projectId').lean();
+    const readable = (await candidateProjects(integration.userId)).length > 0;
     const client = createClient(integration.email, decryptJson(integration.credsEncrypted));
     client.on('error', (err) => Sentry.logger.info('IMAP connection error', { traceId, integrationId: String(integrationId), error: err.message }));
     await client.connect();
     try {
       for (const folder of integration.email.folders.map((entry) => entry.toObject())) {
-        stored += await syncFolder({ client, integration, folder, sources, traceId });
+        stored += await syncFolder({ client, integration, folder, readable, traceId });
       }
     } finally {
       await client.logout().catch(() => client.close());

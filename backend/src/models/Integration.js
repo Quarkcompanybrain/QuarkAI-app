@@ -5,8 +5,9 @@ const { softDeletePlugin } = require('../utils/softDeletePlugin');
 // IMAP) and Cheerio AI (via its "send webhook" workflow step) are personal,
 // not org-wide, so this is deliberately not scoped to an org. A user has at
 // most one WhatsApp account, up to five mailboxes and up to five Cheerio
-// connections. Projects pick which of a user's chats, mailboxes or Cheerio
-// connections feed them (see ProjectSource).
+// connections. The owner picks which WhatsApp chats Quark AI may read (a
+// mailbox or Cheerio connection is read whole), and each item is routed to
+// the one of the owner's projects it is about (services/memory/routing.js).
 const emailFolderSchema = new Schema(
   {
     path: { type: String, required: true },

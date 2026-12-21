@@ -1,6 +1,6 @@
 const { Router } = require('express');
 const ctrl = require('../controllers/project.controller');
-const sourceCtrl = require('../controllers/projectSource.controller');
+const memoryCtrl = require('../controllers/projectMemory.controller');
 const chunkCtrl = require('../controllers/chunk.controller');
 const { requireAuth } = require('../middleware/auth');
 const { requireOrgContext } = require('../middleware/activeOrg');
@@ -24,9 +24,6 @@ router.delete('/:projectId/members/:userId', requireProjectMember, ctrl.removePr
 router.patch('/:projectId/chunks/:chunkId', requireProjectMember, requireProjectAdmin, chunkCtrl.updateProjectChunk);
 router.delete('/:projectId/chunks/:chunkId', requireProjectMember, requireProjectAdmin, chunkCtrl.deleteProjectChunk);
 
-router.get('/:projectId/sources', requireProjectMember, sourceCtrl.listSources);
-router.post('/:projectId/sources', requireProjectMember, sourceCtrl.addSource);
-router.delete('/:projectId/sources/:sourceId', requireProjectMember, sourceCtrl.removeSource);
-router.get('/:projectId/whatsapp-memory', requireProjectMember, sourceCtrl.listWhatsAppMemory);
+router.get('/:projectId/whatsapp-memory', requireProjectMember, memoryCtrl.listWhatsAppMemory);
 
 module.exports = router;

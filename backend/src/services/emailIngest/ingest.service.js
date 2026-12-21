@@ -1,12 +1,13 @@
 const Sentry = require('@sentry/node');
 const { randomUUID } = require('crypto');
 const EmailMessage = require('../../models/EmailMessage');
-const ProjectSource = require('../../models/ProjectSource');
 const Integration = require('../../models/Integration');
 const Project = require('../../models/Project');
 const File = require('../../models/File');
 const { decideAndStore } = require('../memory/ingest.service');
 const { buildProjectContext } = require('../memory/projectContext');
+const { canFeedProject } = require('../memory/routing');
+const { routeDueItems } = require('../memory/routeDue');
 const { splitFileIntoChunks } = require('../memory/split.service');
 const { processFile } = require('../processing/processFile');
 const { isAiPaused, nextRetry, shouldReport } = require('../../utils/aiErrors');
@@ -52,8 +53,8 @@ New content of this email:
 ${body || '(no body text)'}`;
 }
 
-async function ingestEmailForProject({ email, source, integration, project, traceId }) {
-  const projectContext = await buildProjectContext(project, { integrationId: integration._id });
+async function ingestEmailForProject({ email, integration, project, traceId }) {
+  const projectContext = buildProjectContext(project, { routed: true });
   const metadata = {
     isEmail: true,
     integrationId: integration._id,
@@ -87,8 +88,8 @@ async function ingestEmailForProject({ email, source, integration, project, trac
       : await splitFileIntoChunks({ kind: 'text', text: body }, `Email: ${email.subject || '(no subject)'}`, { traceId });
     for (const [index, piece] of pieces.entries()) {
       const outcome = await decideAndStore({
-        orgId: source.orgId,
-        projectId: source.projectId,
+        orgId: project.orgId,
+        projectId: project._id,
         ownerId: integration.userId,
         sourceType: 'email',
         text: emailCandidate(email, piece, threadContext, { index, total: pieces.length }),
@@ -101,14 +102,14 @@ async function ingestEmailForProject({ email, source, integration, project, trac
 
   for (const attachment of email.attachments.filter((entry) => entry.s3Key)) {
     // A retry must not create a second File for an attachment already handled.
-    const existing = await File.findOne({ projectId: source.projectId, 'email.emailMessageId': email._id, s3Key: attachment.s3Key }).select('_id').lean();
+    const existing = await File.findOne({ projectId: project._id, 'email.emailMessageId': email._id, s3Key: attachment.s3Key }).select('_id').lean();
     if (existing) {
       fileIds.push(String(existing._id));
       continue;
     }
     const file = await File.create({
-      orgId: source.orgId,
-      projectId: source.projectId,
+      orgId: project.orgId,
+      projectId: project._id,
       ownerId: integration.userId,
       s3Key: attachment.s3Key,
       filename: attachment.filename,
@@ -182,18 +183,18 @@ async function processEntry(messageId, projectId) {
 
   const traceId = randomUUID();
   try {
-    const [source, integration, project] = await Promise.all([
-      ProjectSource.findOne({ _id: entry.sourceId, sourceType: 'email' }).lean(),
+    const [integration, project] = await Promise.all([
       Integration.findOne({ _id: claimed.integrationId, type: 'email' }).select('userId').lean(),
-      Project.findById(entry.projectId).select('name description websiteUrl').lean(),
+      Project.findById(entry.projectId).select('name description websiteUrl orgId').lean(),
     ]);
-    if (!source || !integration || !project) {
-      const reason = !source ? 'Mailbox is no longer linked to this project.' : !integration ? 'Mailbox was disconnected.' : 'Project is no longer available.';
+    const stillMember = integration && project ? await canFeedProject(integration.userId, project._id) : false;
+    if (!integration || !project || !stillMember) {
+      const reason = !integration ? 'Mailbox was disconnected.' : !project ? 'Project is no longer available.' : 'The mailbox owner is no longer a member of this project.';
       await finishEntry(messageId, projectId, claimId, { status: 'skipped', reason, processedAt: new Date() });
       return;
     }
 
-    const { chunkIds, fileIds, failedFiles } = await ingestEmailForProject({ email: claimed, source, integration, project, traceId });
+    const { chunkIds, fileIds, failedFiles } = await ingestEmailForProject({ email: claimed, integration, project, traceId });
     const reasons = [];
     if (!chunkIds.length) reasons.push('No lasting information found.');
     if (failedFiles.length) reasons.push(`Could not process: ${failedFiles.join(', ')}.`);
@@ -238,12 +239,44 @@ async function recoverExpiredClaims() {
   );
 }
 
-/** Evaluates every pending (email, project) pair, oldest email first. Safe to call from several processes. */
+/** What the router sees of one email: who, when, subject and the start of the new text. */
+function routingText(email) {
+  const body = (email.replyText || email.text || '').trim();
+  const attachments = email.attachments.filter((attachment) => attachment.s3Key).map((attachment) => attachment.filename);
+  return `Email ${email.fromMe ? 'sent by the mailbox owner' : 'received'} at ${email.sentAt.toISOString()}
+From: ${formatAddress(email.from)}
+To: ${email.to.map(formatAddress).join(', ') || 'none'}${email.cc.length ? `\nCc: ${email.cc.map(formatAddress).join(', ')}` : ''}
+Subject: ${email.subject || '(no subject)'}${attachments.length ? `\nAttachments: ${attachments.join(', ')}` : ''}
+${body.slice(0, 1500) || '(no body text)'}`;
+}
+
+/** An email continuing a thread that is already filed follows it. */
+async function threadProject(email) {
+  const earlier = await EmailMessage.findOne({ integrationId: email.integrationId, threadKey: email.threadKey, _id: { $ne: email._id }, 'routing.status': 'routed' })
+    .sort({ sentAt: -1 })
+    .select('routing.projectId')
+    .lean();
+  return earlier?.routing?.projectId || null;
+}
+
+function routeDueEmails() {
+  return routeDueItems({
+    Model: EmailMessage,
+    sortField: 'sentAt',
+    describe: routingText,
+    inheritFrom: threadProject,
+    sourceDescription: (integration) => `the mailbox ${integration.emailAddress || ''}`.trim(),
+    pipeline: 'email',
+  });
+}
+
+/** Routes new emails to a project, then evaluates every pending (email, project) pair, oldest email first. Safe to call from several processes. */
 async function processDueEmails() {
   if (running) return;
   running = true;
   try {
     await recoverExpiredClaims();
+    await routeDueEmails();
     // Bounded so one call can't monopolise the worker; the next poll continues.
     for (let round = 0; round < 10; round++) {
       if (isAiPaused()) return;

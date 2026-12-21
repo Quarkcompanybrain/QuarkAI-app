@@ -3,16 +3,16 @@ const ctrl = require('../controllers/project.controller');
 const sourceCtrl = require('../controllers/projectSource.controller');
 const chunkCtrl = require('../controllers/chunk.controller');
 const { requireAuth } = require('../middleware/auth');
-const { requireOrgContext, requireOrgAdmin } = require('../middleware/activeOrg');
+const { requireOrgContext } = require('../middleware/activeOrg');
 const { requireProjectMember, requireProjectAdmin } = require('../middleware/scoping');
 
 const router = Router();
 
 router.use(requireAuth, requireOrgContext);
 
-// Only org admins create projects, so admins are members of every project
-// they create and the daily brief never leaks a project to an outsider.
-router.post('/', requireOrgAdmin, ctrl.createProject);
+// Any org member can create projects (up to MAX_PROJECTS_PER_USER each); the
+// creator becomes the project's admin and its first member.
+router.post('/', ctrl.createProject);
 router.get('/', ctrl.listMyProjects);
 router.get('/:projectId', requireProjectMember, ctrl.getProject);
 router.patch('/:projectId', requireProjectMember, ctrl.updateProject);

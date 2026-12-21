@@ -33,7 +33,7 @@ async function resolveActiveOrg(user) {
 
 async function serializeUser(user) {
   const avatarUrl = user.avatarKey ? await getSignedDownloadUrl(user.avatarKey) : null;
-  return { id: user._id, email: user.email, name: user.name, avatarUrl };
+  return { id: user._id, email: user.email, name: user.name, avatarUrl, dailyReportOptIn: Boolean(user.dailyReportOptIn) };
 }
 
 const verifySignupOtp = asyncHandler(async (req, res) => {
@@ -119,10 +119,19 @@ const switchOrg = asyncHandler(async (req, res) => {
 });
 
 const updateProfile = asyncHandler(async (req, res) => {
-  const { name } = req.body;
-  if (!name || !name.trim()) throw new ApiError(400, 'name is required.');
+  const { name, dailyReportOptIn } = req.body;
+  const update = {};
+  if (name !== undefined) {
+    if (!String(name).trim()) throw new ApiError(400, 'name is required.');
+    update.name = String(name).trim();
+  }
+  if (dailyReportOptIn !== undefined) {
+    if (typeof dailyReportOptIn !== 'boolean') throw new ApiError(400, 'dailyReportOptIn must be true or false.');
+    update.dailyReportOptIn = dailyReportOptIn;
+  }
+  if (!Object.keys(update).length) throw new ApiError(400, 'Nothing to update.');
 
-  const user = await User.findByIdAndUpdate(req.user.id, { name: name.trim() }, { new: true });
+  const user = await User.findByIdAndUpdate(req.user.id, update, { new: true });
   if (!user) throw new ApiError(404, 'User not found.');
 
   Sentry.logger.info('Profile updated', { userId: req.user.id });
